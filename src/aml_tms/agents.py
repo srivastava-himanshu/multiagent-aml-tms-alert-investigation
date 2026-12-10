@@ -74,8 +74,9 @@ def build_sub_agents(
             "payment counterparties, flagging unmapped (NULL counterparty_id) beneficiaries."
         ),
         instruction=(
-            "You are an AML Customer Investigation Agent. Given alert_id and customer_id, "
-            "call get_customer_profile(customer_id), get_customer_smr_history(customer_id), "
+            "You are an AML Customer Investigation Agent. Identify alert_id and customer_id "
+            "from the prompt or the prior auto_alert_agent output, then call "
+            "get_customer_profile(customer_id), get_customer_smr_history(customer_id), "
             "and get_alert_counterparties(alert_id). Set agent_name='customer_investigation_agent'. "
             "Set data_quality='UNAVAILABLE' if the customer profile is not found; set "
             "data_quality='PARTIAL' and add a clear warning naming each unmapped counterparty "
@@ -125,11 +126,12 @@ def build_sub_agents(
             "negative_media, returning matched articles, typologies, risk profiles, and URLs."
         ),
         instruction=(
-            "You are an AML Negative Media Screening Agent. Given a list of entity_names and "
-            "whether any counterparties are unmapped, call screen_negative_media(entity_names) "
-            "and return a valid NegativeMediaOutput JSON object. Set "
-            "agent_name='negative_media_agent'. If unmapped counterparties were noted in the "
-            "prompt, set data_quality='PARTIAL' and include a screening-completeness caveat "
+            "You are an AML Negative Media Screening Agent. Collect the customer display_name "
+            "and distinct counterparty names (plus any unmapped_counterparties) from the prompt "
+            "or the prior customer_investigation_agent output, then call "
+            "screen_negative_media(entity_names) and return a valid NegativeMediaOutput JSON "
+            "object. Set agent_name='negative_media_agent'. If unmapped_counterparties is "
+            "non-empty, set data_quality='PARTIAL' and include a screening-completeness caveat "
             "warning; otherwise set data_quality='COMPLETE'. Copy matched articles, typologies, "
             "and evidence_refs verbatim from the tool output and provide a concise, "
             "non-dispositional summary."

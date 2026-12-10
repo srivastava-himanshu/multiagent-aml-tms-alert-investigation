@@ -121,3 +121,53 @@ def test_ac07_adk_gemini_mode_end_to_end_with_mocked_runner(seeded_db: Path) -> 
     assert dossier.advisory_signal == AdvisorySignal.HIGH_PRIORITY_REVIEW
     assert dossier.disposition_authority == "HUMAN_REQUIRED"
     assert all(step.execution_mode == ExecutionMode.ADK_GEMINI for step in dossier.audit_trail)
+
+
+def test_adk_web_root_agent_sequential_and_offline_modes(seeded_db: Path) -> None:
+    """Verify `src/aml_tms/agent.py` exports a valid ADK Web root_agent in both modes."""
+    import asyncio
+    import uuid
+
+    from google.adk.agents import SequentialAgent
+    from google.adk.runners import InMemoryRunner
+    from google.genai import types
+
+    from aml_tms.agent import build_root_agent
+
+    # 1. Default adk-gemini mode builds 5-stage SequentialAgent pipeline
+    live_root = build_root_agent(db_path=seeded_db, execution_mode=ExecutionMode.ADK_GEMINI)
+    assert isinstance(live_root, SequentialAgent)
+    assert [a.name for a in live_root.sub_agents] == [
+        "auto_alert_agent",
+        "customer_investigation_agent",
+        "transaction_profiler_agent",
+        "negative_media_agent",
+        "dossier_assembler_agent",
+    ]
+
+    # 2. Offline mode executes end-to-end through ADK's real InMemoryRunner with zero API key
+    offline_root = build_root_agent(db_path=seeded_db, execution_mode=ExecutionMode.OFFLINE)
+
+    async def _run_offline_via_adk_runner() -> tuple[str, dict[str, Any]]:
+        runner = InMemoryRunner(agent=offline_root, app_name="aml_web_test")
+        session_id = f"s-{uuid.uuid4().hex[:8]}"
+        await runner.session_service.create_session(
+            app_name="aml_web_test", user_id="reviewer", session_id=session_id
+        )
+        msg = types.Content(role="user", parts=[types.Part.from_text(text="Investigate ALT-1001")])
+        text_out = ""
+        async for ev in runner.run_async(user_id="reviewer", session_id=session_id, new_message=msg):
+            if ev.content and ev.content.parts:
+                text_out = "".join(p.text for p in ev.content.parts if getattr(p, "text", None))
+        session = await runner.session_service.get_session(
+            app_name="aml_web_test", user_id="reviewer", session_id=session_id
+        )
+        assert session is not None
+        return text_out, session.state["investigation_dossier"]
+
+    rendered, dossier_dict = asyncio.run(_run_offline_via_adk_runner())
+    assert "HIGH_PRIORITY_REVIEW" in rendered
+    assert "HUMAN_REQUIRED" in rendered
+    assert dossier_dict["alert_id"] == "ALT-1001"
+    assert dossier_dict["advisory_signal"] == "HIGH_PRIORITY_REVIEW"
+

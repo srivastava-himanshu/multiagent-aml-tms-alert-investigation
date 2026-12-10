@@ -56,7 +56,23 @@ export GOOGLE_API_KEY="your-gemini-api-key"
 python -m aml_tms.cli --alert-id ALT-1001 --mode adk-gemini
 ```
 
-### 4. Run automated verification suite (`pytest`)
+### 4. Run via Google ADK Web UI (`adk web`)
+`src/aml_tms/agent.py` exports `root_agent` for `adk web` discovery:
+
+```bash
+# Live ADK 2.0 + Gemini Flash pipeline in ADK Web UI
+export PYTHONPATH=src
+export GOOGLE_API_KEY="your-gemini-api-key"
+python -m google.adk.cli web src
+
+# Zero-credential offline mode in ADK Web UI
+export PYTHONPATH=src
+export AML_TMS_EXECUTION_MODE=offline
+python -m google.adk.cli web src
+```
+Select **`aml_tms`** in the ADK Web dropdown and send a message such as `Investigate ALT-1001`, `Investigate ALT-1002`, or `Investigate ALT-1003`.
+
+### 5. Run automated verification suite (`pytest`)
 ```bash
 pytest -v
 ```
