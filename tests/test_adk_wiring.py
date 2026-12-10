@@ -1,0 +1,123 @@
+"""AC-07: Google ADK 2.0 + Gemini Flash wiring verification tests."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from google.adk.agents import LlmAgent
+
+from aml_tms.config import DEFAULT_GEMINI_MODEL, InvestigationConfig
+from aml_tms.contracts import (
+    AdvisorySignal,
+    AutoAlertOutput,
+    CustomerInvestigationOutput,
+    ExecutionMode,
+    NegativeMediaOutput,
+    TransactionProfileOutput,
+)
+from aml_tms.coordinator import InvestigationCoordinator
+
+
+def test_ac07_adk_agents_configured_with_latest_gemini_flash_and_readonly_tools(
+    seeded_db: Path,
+) -> None:
+    """Verify ADK 2.0 LlmAgent construction, model defaults/overrides, and bounded tools."""
+    config = InvestigationConfig(
+        db_path=seeded_db,
+        execution_mode=ExecutionMode.ADK_GEMINI,
+    )
+    coordinator = InvestigationCoordinator(config)
+    bundle = coordinator.get_adk_agents()
+
+    agents = [
+        bundle.auto_alert_agent,
+        bundle.customer_investigation_agent,
+        bundle.transaction_profiler_agent,
+        bundle.negative_media_agent,
+    ]
+    assert [a.name for a in agents] == [
+        "auto_alert_agent",
+        "customer_investigation_agent",
+        "transaction_profiler_agent",
+        "negative_media_agent",
+    ]
+
+    for agent in agents:
+        assert isinstance(agent, LlmAgent)
+        assert agent.model == DEFAULT_GEMINI_MODEL == "gemini-3.8-flash"
+        assert agent.disallow_transfer_to_parent is True
+        assert agent.disallow_transfer_to_peers is True
+        assert len(agent.tools) >= 1
+        assert agent.output_schema is not None
+
+    # Verify exact bounded tool names registered per agent (GR-02)
+    assert [t.__name__ for t in bundle.auto_alert_agent.tools] == ["get_alert_context"]
+    assert [t.__name__ for t in bundle.customer_investigation_agent.tools] == [
+        "get_customer_profile",
+        "get_customer_smr_history",
+        "get_alert_counterparties",
+    ]
+    assert [t.__name__ for t in bundle.transaction_profiler_agent.tools] == [
+        "compute_transaction_profile"
+    ]
+    assert [t.__name__ for t in bundle.negative_media_agent.tools] == ["screen_negative_media"]
+
+    # Verify GEMINI_MODEL env override works cleanly
+    custom_cfg = InvestigationConfig.from_env(
+        db_path=seeded_db,
+        execution_mode=ExecutionMode.ADK_GEMINI,
+        gemini_model="gemini-3.8-flash-custom",
+    )
+    custom_bundle = InvestigationCoordinator(custom_cfg).get_adk_agents()
+    assert custom_bundle.auto_alert_agent.model == "gemini-3.8-flash-custom"
+
+
+def test_ac07_adk_gemini_mode_end_to_end_with_mocked_runner(seeded_db: Path) -> None:
+    """Execute coordinator in adk-gemini mode via mocked ADK runner calling the real tools."""
+    invoked_agents: list[str] = []
+
+    offline_helper = InvestigationCoordinator(
+        InvestigationConfig(db_path=seeded_db, execution_mode=ExecutionMode.OFFLINE)
+    )
+
+    def fake_adk_runner(agent: LlmAgent, prompt: str, output_model: type[Any]) -> Any:
+        invoked_agents.append(agent.name)
+        assert isinstance(agent, LlmAgent)
+        assert agent.model == "gemini-3.8-flash"
+
+        # Invoke the real bounded read-only tool callables registered on each ADK agent
+        if output_model is AutoAlertOutput:
+            assert agent.tools[0]("ALT-1001")["threshold_breach_ratio"] == 3.89
+            return offline_helper._run_auto_alert_offline("ALT-1001")
+        if output_model is CustomerInvestigationOutput:
+            assert agent.tools[0]("CUST-001")["found"] is True
+            return offline_helper._run_customer_investigation_offline("ALT-1001", "CUST-001")
+        if output_model is TransactionProfileOutput:
+            assert agent.tools[0]("ALT-1001")["near_threshold_txn_count"] == 4
+            return offline_helper._run_transaction_profiler_offline("ALT-1001")
+        if output_model is NegativeMediaOutput:
+            screen = agent.tools[0](["Aiden Vance", "Apex Remit Holdings Pty Ltd"])
+            assert screen["matched_article_ids"] == ["ART-901"]
+            return offline_helper._run_negative_media_offline(
+                ["Aiden Vance", "Apex Remit Holdings Pty Ltd"], []
+            )
+        raise AssertionError(f"Unexpected output model: {output_model}")
+
+    adk_config = InvestigationConfig(
+        db_path=seeded_db,
+        execution_mode=ExecutionMode.ADK_GEMINI,
+    )
+    coordinator = InvestigationCoordinator(adk_config, adk_runner_fn=fake_adk_runner)
+    dossier = coordinator.investigate("ALT-1001")
+
+    assert invoked_agents == [
+        "auto_alert_agent",
+        "customer_investigation_agent",
+        "transaction_profiler_agent",
+        "negative_media_agent",
+    ]
+    assert dossier.execution_mode == ExecutionMode.ADK_GEMINI
+    assert dossier.advisory_signal == AdvisorySignal.HIGH_PRIORITY_REVIEW
+    assert dossier.disposition_authority == "HUMAN_REQUIRED"
+    assert all(step.execution_mode == ExecutionMode.ADK_GEMINI for step in dossier.audit_trail)
