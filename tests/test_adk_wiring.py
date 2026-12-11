@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from google.adk.agents import LlmAgent
+from google.adk.models import Gemini
 
 from aml_tms.config import DEFAULT_GEMINI_MODEL, InvestigationConfig
 from aml_tms.contracts import (
@@ -45,7 +46,12 @@ def test_ac07_adk_agents_configured_with_latest_gemini_flash_and_readonly_tools(
 
     for agent in agents:
         assert isinstance(agent, LlmAgent)
-        assert agent.model == DEFAULT_GEMINI_MODEL == "gemini-3.8-flash"
+        assert isinstance(agent.model, Gemini)
+        assert agent.model.model == DEFAULT_GEMINI_MODEL == "gemini-3.8-flash"
+        assert agent.model.retry_options is not None
+        assert agent.model.retry_options.attempts == 5
+        assert 503 in (agent.model.retry_options.http_status_codes or [])
+        assert 429 in (agent.model.retry_options.http_status_codes or [])
         assert agent.disallow_transfer_to_parent is True
         assert agent.disallow_transfer_to_peers is True
         assert len(agent.tools) >= 1
@@ -70,7 +76,8 @@ def test_ac07_adk_agents_configured_with_latest_gemini_flash_and_readonly_tools(
         gemini_model="gemini-3.8-flash-custom",
     )
     custom_bundle = InvestigationCoordinator(custom_cfg).get_adk_agents()
-    assert custom_bundle.auto_alert_agent.model == "gemini-3.8-flash-custom"
+    assert isinstance(custom_bundle.auto_alert_agent.model, Gemini)
+    assert custom_bundle.auto_alert_agent.model.model == "gemini-3.8-flash-custom"
 
 
 def test_ac07_adk_gemini_mode_end_to_end_with_mocked_runner(seeded_db: Path) -> None:
@@ -84,7 +91,8 @@ def test_ac07_adk_gemini_mode_end_to_end_with_mocked_runner(seeded_db: Path) -> 
     def fake_adk_runner(agent: LlmAgent, prompt: str, output_model: type[Any]) -> Any:
         invoked_agents.append(agent.name)
         assert isinstance(agent, LlmAgent)
-        assert agent.model == "gemini-3.8-flash"
+        assert isinstance(agent.model, Gemini)
+        assert agent.model.model == "gemini-3.8-flash"
 
         # Invoke the real bounded read-only tool callables registered on each ADK agent
         if output_model is AutoAlertOutput:

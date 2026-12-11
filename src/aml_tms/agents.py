@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, TypeVar
 
 from google.adk.agents import LlmAgent
+from google.adk.models import Gemini
 from google.adk.runners import InMemoryRunner
 from google.genai import types
 from pydantic import BaseModel
@@ -36,6 +37,20 @@ class AgentBundle:
     negative_media_agent: LlmAgent
 
 
+def build_gemini_model(model: str = DEFAULT_GEMINI_MODEL) -> Gemini:
+    """Wrap Gemini Flash with exponential-backoff retries for transient 429/5xx spikes."""
+    return Gemini(
+        model=model,
+        retry_options=types.HttpRetryOptions(
+            attempts=5,
+            initial_delay=1.0,
+            max_delay=16.0,
+            exp_base=2.0,
+            http_status_codes=[429, 500, 503, 504],
+        ),
+    )
+
+
 def build_sub_agents(
     toolbox: ReadOnlyToolbox,
     *,
@@ -43,10 +58,11 @@ def build_sub_agents(
 ) -> AgentBundle:
     """Construct the four bounded Google ADK 2.0 LlmAgent instances configured with Gemini Flash."""
     tools = toolbox.as_adk_callables()
+    gemini_model = build_gemini_model(model)
 
     auto_alert_agent = LlmAgent(
         name="auto_alert_agent",
-        model=model,
+        model=gemini_model,
         description=(
             "Synthesises triggered TMS alert metadata, rule parameters, and deterministic "
             "threshold breach ratio for L1 investigation triage."
@@ -68,7 +84,7 @@ def build_sub_agents(
 
     customer_investigation_agent = LlmAgent(
         name="customer_investigation_agent",
-        model=model,
+        model=gemini_model,
         description=(
             "Investigates the alerted customer's KYC profile, historical SMR filings, and "
             "payment counterparties, flagging unmapped (NULL counterparty_id) beneficiaries."
@@ -97,7 +113,7 @@ def build_sub_agents(
 
     transaction_profiler_agent = LlmAgent(
         name="transaction_profiler_agent",
-        model=model,
+        model=gemini_model,
         description=(
             "Consumes deterministically computed transaction aggregations, baseline ratios, "
             "and property_* flag counts and synthesises a concise behavioural narrative."
@@ -120,7 +136,7 @@ def build_sub_agents(
 
     negative_media_agent = LlmAgent(
         name="negative_media_agent",
-        model=model,
+        model=gemini_model,
         description=(
             "Screens the primary customer and distinct payment counterparty names against "
             "negative_media, returning matched articles, typologies, risk profiles, and URLs."
