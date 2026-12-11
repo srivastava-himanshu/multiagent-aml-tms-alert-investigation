@@ -1,32 +1,67 @@
-# 01 — System Specification, Scope & Guardrails
+# 01 — System Specification, ADK 2.0 Architecture & Guardrails
 
 ## 1. Objective & Domain Context
-Build a bounded, human-in-the-loop multi-agent investigation prototype for **AML Transaction Monitoring (TMS) Alerts** using **Google ADK 2.0 (`google-adk`)** and **Gemini Flash**. Given an `alert_id`, the system coordinates four specialised sub-agents to gather evidence, compute deterministic behavioural profiles, screen counterparties and adverse media, and assemble an auditable `InvestigationDossier` for an authorised L1/L2 Financial Crime investigator.
+Build a bounded, human-in-the-loop multi-agent investigation prototype for **AML Transaction Monitoring (TMS) Alerts** natively in **Google ADK 2.0 (`google-adk`)** and **Gemini Flash**. Given an `alert_id`, a root ADK 2.0 **`Workflow`** orchestrates five independent sub-agents over shared ADK **session state** to collate alert context, investigate the customer/SMRs/counterparties, compute deterministic behavioural profiles, screen adverse media, and present an auditable, advisory-only `InvestigationDossier` for an authorised L1/L2 Financial Crime investigator.
 
-## 2. Scope & Non-Goals (3-Hour Timebox)
+## 2. Scope & Non-Goals
+
 ### In Scope
-- Deterministic coordinator orchestrating four specialised sub-agents:
-  1. `auto_alert_agent` (Alert & Rule Context Investigation)
-  2. `customer_investigation_agent` (Customer, Counterparty & Prior SMR Investigation)
-  3. `transaction_profiler_agent` (Deterministic Behavioural & Anomaly Profiling)
-  4. `negative_media_agent` (Adverse Media & Typology Screening)
-- Local SQLite (or DuckDB) relational data store seeded with deterministic synthetic banking data.
-- Pydantic v2 contracts enforcing input/output schemas, data-quality statuses, and non-disposition rules.
-- Dual execution modes:
-  - `adk-gemini`: Live multi-agent execution via Google ADK 2.0 + Gemini Flash (default `gemini-3.8-flash`, configurable via `GEMINI_MODEL`).
-  - `offline`: Zero-credential deterministic fallback executing the exact same tools, schemas, and dossier builder so reviewers can run and test locally without API keys.
-- CLI entry point producing both structured JSON and a human-readable investigator summary.
+- **Native Google ADK 2.0 Root `Workflow`** (`aml_tms_agent/agent.py`, exporting `root_agent = Workflow(...)`) wiring five independent sub-agents via explicit sequential **`edges`**:
+  1. `auto_alert_agent` — Alert & Rule Context Investigation (writes `alert_id`, `customer_id`, `auto_alert` to session state)
+  2. `customer_investigation_agent` — Customer KYC, Counterparty & Prior SMR Investigation (reads `customer_id` / `alert_id` from session state; writes `customer_investigation` & `screen_entities`)
+  3. `transaction_profiler_agent` — Deterministic Behavioural & Anomaly Profiling (reads `alert_id` from session state; writes `transaction_profile`)
+  4. `negative_media_agent` — Adverse Media & Typology Screening (reads `screen_entities` from session state; writes `negative_media`)
+  5. `summary_agent` — Investigation Dossier Assembly & L1/L2 Summary (validates all 4 session-state contracts, derives `AdvisorySignal`, enforces `HUMAN_REQUIRED`, and summarises findings)
+- **Native ADK Execution Only:** Executed directly via `adk web aml_tms_agent` and `adk run aml_tms_agent` (no custom CLI wrapper or separate `offline` coordinator runtime).
+- **Local SQLite Data Store:** 6-table relational store (`customers`, `alerts`, `transactions`, `alert_transaction_mapping`, `smr`, `negative_media`) auto-seeded deterministically with synthetic banking data (`data/aml_tms.db`).
+- **Pydantic v2 Contracts:** Strict input/output models enforcing data-quality statuses, provenance (`evidence_refs`), and non-disposition rules (`GR-01`–`GR-04`).
+- **Automated Verification (`pytest`):** Unit and session-state integration tests validating SQLite read-only enforcement, deterministic math, guardrails, session isolation, and ADK 2.0 `Workflow` / `AgentLoader` wiring without requiring live API calls.
 
 ### Explicit Non-Goals
-- No web frontend/UI or external paid API integrations.
+- No custom web frontend, custom Python orchestrator loop, custom CLI wrapper, or offline fallback runtime outside native ADK (`adk web` / `adk run`).
 - No live customer PII or restricted banking datasets.
 - No autonomous case disposition, alert closure, customer offboarding, or AUSTRAC SMR submission.
+
+---
 
 ## 3. Non-Negotiable Financial Crime Guardrails
 
 | Guardrail ID | Rule | Enforcement Mechanism |
 | :--- | :--- | :--- |
-| **GR-01: Human Disposition Authority** | Agents produce **advisory signals and cited evidence only**. No agent or dossier may emit a final disposition (`CLOSE_ALERT`, `FILE_SMR`, `BLOCK_ACCOUNT`, `EXIT_CUSTOMER`). | Pydantic `Literal["HUMAN_REQUIRED"]` on `disposition_authority` and restricted `AdvisorySignal` enum (`HIGH_PRIORITY_REVIEW`, `STANDARD_REVIEW`, `INSUFFICIENT_DATA_ESCALATE`). |
-| **GR-02: Bounded Read-Only Tools** | Sub-agents may only invoke approved, read-only query/profiling functions scoped to the target `alert_id` / `customer_id` / entity list. | No write/update/delete SQL permissions or mutation tools registered with ADK agents. |
-| **GR-03: Deterministic Math Over LLM Arithmetic** | All transaction aggregations, velocity ratios, threshold comparisons, and structuring counts must be computed in Python/SQL tools, not by the LLM. | `transaction_profiler_agent` receives pre-computed numeric metrics from `compute_transaction_profile` and only synthesises the narrative. |
-| **GR-04: End-to-End Audit & Provenance** | Every dossier must record which agents ran, execution mode, timestamps, latency, and exact record IDs (`evidence_refs`) supporting each finding. | `AuditStep` log list attached to `InvestigationDossier` and validated in tests. |
+| **GR-01: Human Disposition Authority** | Agents produce **advisory signals and cited evidence only**. No agent or dossier may emit a final disposition (`CLOSE_ALERT`, `FILE_SMR`, `BLOCK_ACCOUNT`, `EXIT_CUSTOMER`). | Pydantic `Literal["HUMAN_REQUIRED"]` on `disposition_authority`, restricted `AdvisorySignal` enum (`HIGH_PRIORITY_REVIEW`, `STANDARD_REVIEW`, `INSUFFICIENT_DATA_ESCALATE`), and `ConfigDict(extra="forbid")`. |
+| **GR-02: Bounded Read-Only Tools** | Sub-agents may only invoke approved, read-only query/profiling functions scoped to the target `alert_id` / `customer_id` / entity list. | Engine-level read-only SQLite connections (`file:...?mode=ro` URI + `PRAGMA query_only = ON`) and zero mutation tools registered on any `Agent`. |
+| **GR-03: Deterministic Math Over LLM Arithmetic** | All transaction aggregations, velocity ratios, threshold comparisons, and structuring counts must be computed in Python/SQL tools, not by the LLM. | Deterministic `Decimal` (`ROUND_HALF_UP`) calculations inside read-only tools; validated Pydantic outputs are written directly to `ToolContext.state` so LLMs only synthesise narratives. |
+| **GR-04: End-to-End Audit & Provenance** | Every dossier must record which agents ran, timestamps, latency (`duration_ms`), warnings, and exact record IDs (`evidence_refs`) supporting each finding. | Each sub-agent tool appends a validated `AuditStep` to `session.state["audit_trail"]`, assembled into `InvestigationDossier.audit_trail` and verified by `pytest`. |
+
+---
+
+## 4. Native Google ADK 2.0 Design & Refactoring Standards
+
+All future development and refactors **must** adhere to these ADK-native conventions (codified from refactoring an initial `src/` Python-library layout to native ADK 2.0):
+
+1. **Top-Level ADK Agent Package (`aml_tms_agent/`):**
+   - Place the agent package directly at repository root (`aml_tms_agent/agent.py` + `aml_tms_agent/sub_agents/<name>/agent.py`) rather than nested under `src/` with custom runner/CLI entry points.
+   - Launch in **single-agent mode** (`adk web aml_tms_agent`, `adk run aml_tms_agent`) so `AgentLoader` exposes only `aml_tms_agent` without listing non-agent repository folders (`specs/`, `tests/`, `docs/`) or requiring `PYTHONPATH` overrides.
+2. **ADK 2.0 `Workflow` with Sequential `edges` (No Deprecated `SequentialAgent`):**
+   - Define `root_agent = Workflow(name=..., edges=[(START, ...), ...])` using `google.adk.workflow.Workflow` and `START`.
+   - `Workflow` inherits `BaseNode` and is discovered natively by `AgentLoader` when exported as `root_agent`. Do **not** use deprecated `SequentialAgent` or hand-rolled coordinator loops.
+3. **Declarative Module-Level `Agent` Definitions (No Factory Functions):**
+   - Each independent sub-agent lives in its own folder under `aml_tms_agent/sub_agents/<sub_agent_name>/agent.py` and defines its agent declaratively at module top level:
+     ```python
+     from google.adk.agents import Agent
+
+     auto_alert_agent = Agent(name="auto_alert_agent", ...)
+     ```
+   - Avoid wrapper factory functions (`build_*_agent()`, `build_investigation_workflow()`) around ADK agent declarations.
+   - Set `disallow_transfer_to_parent=True` and `disallow_transfer_to_peers=True` on every sub-agent so graph edges strictly control execution order.
+4. **Session-State Handoff & Tool-Side Contract Validation (`ToolContext`):**
+   - Sub-agent tools accept `tool_context: ToolContext` (automatically injected by ADK and omitted from the Gemini tool schema) to read upstream identifiers (`alert_id`, `customer_id`, `screen_entities`) and write validated Pydantic dicts directly to `tool_context.state`.
+   - Do **not** force lightweight Gemini Flash models to manually copy large nested `evidence_refs` arrays into `output_schema` JSON; validating inside the tool eliminates LLM JSON hallucinations (e.g., stray `null` extra keys like `source_table_override: null`) while guaranteeing exact `GR-03` math and `GR-04` provenance.
+   - `auto_alert_agent`'s tool must reset prior investigation state keys at the start of each run so investigating multiple alerts in the same `adk web` session never leaks stale data.
+   - If an unknown `alert_id` is requested, record `alert_error` in session state so downstream sub-agents short-circuit cleanly (`{"skipped": True}`) and `summary_agent` reports the missing alert gracefully.
+5. **Gemini Model Configuration & Resilience:**
+   - Wrap the model in `google.adk.models.Gemini(model=..., retry_options=types.HttpRetryOptions(attempts=5, initial_delay=1.0, max_delay=16.0, exp_base=2.0, http_status_codes=[429, 500, 503, 504]))` so transient capacity spikes (`503 UNAVAILABLE`) and burst rate limits (`429 RESOURCE_EXHAUSTED`) retry automatically.
+   - Keep the model ID configurable via `GEMINI_MODEL` environment variable (default configured in `aml_tms_agent/config.py`, e.g., `gemini-3.5-flash-lite` for higher free-tier RPM or `gemini-3.8-flash` for flagship reasoning).
+6. **Repository Hygiene & Secrets:**
+   - Auto-seed `data/aml_tms.db` on startup via `ensure_database_ready()` if missing; keep `data/*.db`, `.adk/`, and `.env` in `.gitignore`.
+   - Never hardcode or commit `GOOGLE_API_KEY` in code, specs, or `README.md`.

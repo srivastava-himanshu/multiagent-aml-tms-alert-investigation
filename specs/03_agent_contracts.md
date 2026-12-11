@@ -1,21 +1,22 @@
-# 03 — Multi-Agent Contracts & Orchestration Specification
+# 03 — Multi-Agent Contracts, Session State & ADK 2.0 Workflow Specification
 
 ## 1. Shared Data Contracts (Pydantic v2)
 
-All contract models use `ConfigDict(extra="forbid")` to prevent undeclared or autonomous action fields (GR-01).
+All contract models inherit `StrictModel` (`ConfigDict(extra="forbid", populate_by_name=True)`) to prevent undeclared or autonomous action fields (`GR-01`).
+
+Nested evidence/record models (`EvidenceRef`, `SmrRecord`, `CounterpartySummary`, `NegativeMediaHit`) inherit `NestedRecordModel(StrictModel)`, which strips unknown extra keys **only when their value is `None`** (defending against LLM-emitted null noise keys) while still strictly rejecting any non-`None` extra key and any forbidden autonomous action key (`auto_closed`, `smr_filed`, `account_blocked`, `close_alert`, `file_smr`, `block_account`, `exit_customer`) even if `None`.
 
 ### Enums & Shared Sub-Models
 - `AdvisorySignal`: `"HIGH_PRIORITY_REVIEW" | "STANDARD_REVIEW" | "INSUFFICIENT_DATA_ESCALATE"`
-- `ExecutionMode`: `"adk-gemini" | "offline"`
 - `DataQualityStatus`: `"COMPLETE" | "PARTIAL" | "UNAVAILABLE" | "STALE"`
 
 ```yaml
-EvidenceRef:
+EvidenceRef(NestedRecordModel):
   source_table: str          # "alerts" | "customers" | "transactions" | "alert_transaction_mapping" | "smr" | "negative_media"
-  record_id: str             # e.g., "ALT-1001", "CUST-001", "TXN-101", "SMR-001", "ART-901"
+  record_id: str             # e.g., "ALT-1001", "CUST-001", "TXN-101", "ALT-1001:TXN-101", "SMR-001", "ART-901"
   timestamp: str | None      # ISO-8601 UTC timestamp of underlying record
 
-SubAgentBaseOutput:
+SubAgentBaseOutput(StrictModel):
   agent_name: str
   data_quality: DataQualityStatus
   warnings: list[str]
@@ -25,13 +26,19 @@ SubAgentBaseOutput:
 
 ---
 
-## 2. Specialised Sub-Agent Specifications & Output Contracts
+## 2. Independent Sub-Agent Specifications (`aml_tms_agent/sub_agents/`)
 
-### 2.1 `auto_alert_agent` (Alert & Rule Context Investigator)
-- **Description:** Synthesises the triggered TMS alert context, rule metadata, and deterministic threshold breach ratio for L1 investigation triage.
-- **Instruction:** You are an AML Alert Investigation Agent. Given an `alert_id`, invoke `get_alert_context` and return a structured `AutoAlertOutput` with cited evidence and an objective, non-dispositional summary.
-- **Bounded Read-Only Tool:** `get_alert_context(alert_id: str) -> dict` (reads `alerts` row for `alert_id` and computes `threshold_breach_ratio = round(observed_amount / threshold_amount, 2)`).
-- **Output Contract (`AutoAlertOutput`, inherits `SubAgentBaseOutput`):**
+Each sub-agent is defined declaratively at module level using `from google.adk.agents import Agent` inside its own independent folder (`aml_tms_agent/sub_agents/<agent_name>/agent.py`), with `disallow_transfer_to_parent=True`, `disallow_transfer_to_peers=True`, and a retry-configured `Gemini` model (`build_gemini_model()`).
+
+### 2.1 `auto_alert_agent` (`sub_agents/auto_alert_agent/agent.py`)
+- **Role:** Collates triggered TMS alert metadata, rule parameters, and deterministic `threshold_breach_ratio` into session state.
+- **Tool:** `collect_alert_details(alert_id: str, tool_context: ToolContext) -> dict`
+  - Resets prior investigation session keys to isolate consecutive runs.
+  - Queries `alerts` (read-only) and computes `threshold_breach_ratio` using `Decimal` `ROUND_HALF_UP`.
+  - On missing alert: writes `alert_error` and returns `{"found": False, "alert_id": ..., "error": ...}`.
+  - On match: validates `AutoAlertOutput` and writes `alert_id`, `customer_id`, `auto_alert`, and initial `audit_trail` to `tool_context.state`.
+- **ADK `output_key`:** `"auto_alert_summary"`
+- **State Contract (`AutoAlertOutput`, inherits `SubAgentBaseOutput`):**
 ```yaml
 AutoAlertOutput(SubAgentBaseOutput):
   alert_id: str
@@ -46,26 +53,26 @@ AutoAlertOutput(SubAgentBaseOutput):
   alert_status: str
 ```
 
-### 2.2 `customer_investigation_agent` (Customer, Counterparty & Prior SMR Investigator)
-- **Description:** Investigates the alerted customer's KYC profile (`customers`), historical Suspicious Matter Reports (`smr`), and payment counterparties (`transactions`), flagging any unmapped (`counterparty_id IS NULL`) beneficiaries.
-- **Instruction:** You are an AML Customer Investigation Agent. Given `alert_id` and `customer_id`, invoke `get_customer_profile`, `get_customer_smr_history`, and `get_alert_counterparties`, flag unmapped counterparties as `PARTIAL`/`UNAVAILABLE`, and return `CustomerInvestigationOutput`.
-- **Bounded Read-Only Tools:**
-  - `get_customer_profile(customer_id: str) -> dict` (reads `customers`)
-  - `get_customer_smr_history(customer_id: str) -> list[dict]` (reads `smr` for `customer_id`)
-  - `get_alert_counterparties(alert_id: str) -> dict` (joins `alert_transaction_mapping` and `transactions` to aggregate mapped vs. unmapped counterparties for the alert)
+### 2.2 `customer_investigation_agent` (`sub_agents/customer_investigation_agent/agent.py`)
+- **Role:** Uses `customer_id` and `alert_id` from session state to retrieve the customer's KYC profile (`customers`), prior SMRs (`smr`), and alert-linked payment counterparties (`alert_transaction_mapping JOIN transactions`), flagging unmapped (`counterparty_id IS NULL`) beneficiaries.
+- **Tool:** `investigate_alerted_customer(tool_context: ToolContext) -> dict`
+  - Reads `alert_id`, `customer_id`, and `alert_error` from `tool_context.state`.
+  - Short-circuits with `{"skipped": True, ...}` if `alert_error` is present.
+  - Validates `CustomerInvestigationOutput`, writes `customer_investigation`, `screen_entities` (`[display_name, *distinct_counterparty_names]`), and `unmapped_counterparties` to `tool_context.state`, and appends its `AuditStep` to `audit_trail`.
+- **ADK `output_key`:** `"customer_investigation_summary"`
 - **Data Quality Rules:**
-  - `COMPLETE`: Customer record exists and every transaction counterparty has a non-null `counterparty_id`.
-  - `PARTIAL`: Customer record exists, but one or more transactions have `counterparty_id IS NULL` (emit warning naming each unmapped counterparty).
-  - `UNAVAILABLE`: Customer record is missing or no counterparty data can be resolved.
-- **Output Contract (`CustomerInvestigationOutput`, inherits `SubAgentBaseOutput`):**
+  - `COMPLETE`: Customer exists and all alert counterparties have a non-null `counterparty_id`.
+  - `PARTIAL`: Customer exists, but one or more alerted payments have `counterparty_id IS NULL` (emit warning naming each unmapped counterparty).
+  - `UNAVAILABLE`: Customer record is missing.
+- **State Contract (`CustomerInvestigationOutput`, inherits `SubAgentBaseOutput`):**
 ```yaml
-SmrRecord:
+SmrRecord(NestedRecordModel):
   smr_id: str
   customer_id: str
   alert_id: str | None
   smr_date: str
 
-CounterpartySummary:
+CounterpartySummary(NestedRecordModel):
   counterparty_id: str | None
   counterparty_name: str
   txn_count: int
@@ -86,11 +93,14 @@ CustomerInvestigationOutput(SubAgentBaseOutput):
   unmapped_counterparties: list[str]
 ```
 
-### 2.3 `transaction_profiler_agent` (Deterministic Behavioural & Anomaly Profiler)
-- **Description:** Consumes deterministically computed transaction aggregations, baseline comparisons, and `property_*` flag counts from SQL/Python (GR-03) and produces a concise behavioural narrative.
-- **Instruction:** You are an AML Transaction Profiler Agent. Given `alert_id`, invoke `compute_transaction_profile` and return `TransactionProfileOutput`. Never perform independent arithmetic; report the exact metrics returned by the tool.
-- **Bounded Read-Only Tool:** `compute_transaction_profile(alert_id: str) -> dict` (reads holistic customer `transactions` within the alert's `lookback_days` window up to `triggered_at`, joins `alert_transaction_mapping` to distinguish alerted vs. holistic activity, and compares against `customers` baseline — computing all counts, sums, ratios, and `property_*` flag totals in Python/SQL).
-- **Output Contract (`TransactionProfileOutput`, inherits `SubAgentBaseOutput`):**
+### 2.3 `transaction_profiler_agent` (`sub_agents/transaction_profiler_agent/agent.py`)
+- **Role:** Profiles holistic customer activity across the alert's `lookback_days` window up to `triggered_at`, distinguishing alert-mapped transactions (`alert_transaction_mapping`) from unalerted baseline transactions and counting all 8 `property_*` boolean flags deterministically (`GR-03`).
+- **Tool:** `profile_customer_transactions(tool_context: ToolContext) -> dict`
+  - Reads `alert_id` and `alert_error` from `tool_context.state`.
+  - Computes all sums, ratios (`Decimal` `ROUND_HALF_UP`), breakdowns, and `property_*` flag counts in Python/SQL.
+  - Validates `TransactionProfileOutput`, writes `transaction_profile` to `tool_context.state`, and appends its `AuditStep` to `audit_trail`.
+- **ADK `output_key`:** `"transaction_profile_summary"`
+- **State Contract (`TransactionProfileOutput`, inherits `SubAgentBaseOutput`):**
 ```yaml
 TransactionProfileOutput(SubAgentBaseOutput):
   txn_count: int                       # holistic customer transactions in lookback window
@@ -101,8 +111,8 @@ TransactionProfileOutput(SubAgentBaseOutput):
   outbound_amount: float
   avg_txn_amount: float
   max_txn_amount: float
-  volume_vs_expected_ratio: float      # round(total_amount / expected_monthly_volume, 2)
-  txn_count_vs_expected_ratio: float   # round(txn_count / expected_monthly_txns, 2)
+  volume_vs_expected_ratio: float      # Decimal ROUND_HALF_UP(total_amount / expected_monthly_volume, 2)
+  txn_count_vs_expected_ratio: float   # Decimal ROUND_HALF_UP(txn_count / expected_monthly_txns, 2)
   near_threshold_txn_count: int        # count where property_structured_txn == "true"
   cash_txn_count: int                  # count where property_cash_txn == "true"
   highrisk_country_txn_count: int      # count where property_highrisk_country_txn == "true"
@@ -116,16 +126,19 @@ TransactionProfileOutput(SubAgentBaseOutput):
   distinct_counterparty_count: int
 ```
 
-### 2.4 `negative_media_agent` (Adverse Media & Typology Screener)
-- **Description:** Screens the alerted customer name and distinct payment counterparty names against `negative_media`, returning matched articles, typologies, risk profiles, and source URLs.
-- **Instruction:** You are an AML Negative Media Screening Agent. Given the customer name and distinct counterparty names (plus any unmapped-counterparty flag), invoke `screen_negative_media` and return `NegativeMediaOutput`.
-- **Bounded Read-Only Tool:** `screen_negative_media(entity_names: list[str]) -> list[dict]` (case-insensitive exact match against `negative_media.entity_name`).
+### 2.4 `negative_media_agent` (`sub_agents/negative_media_agent/agent.py`)
+- **Role:** Screens the alerted customer and distinct payment counterparty names against `negative_media`.
+- **Tool:** `screen_customer_negative_media(tool_context: ToolContext) -> dict`
+  - Reads `screen_entities`, `unmapped_counterparties`, and `alert_error` from `tool_context.state`.
+  - Runs case-insensitive exact matching against `negative_media.entity_name`.
+  - Validates `NegativeMediaOutput`, writes `negative_media` to `tool_context.state`, and appends its `AuditStep` to `audit_trail`.
+- **ADK `output_key`:** `"negative_media_summary"`
 - **Data Quality Rules:**
   - `COMPLETE`: All entities are mapped/resolved and screened cleanly (zero hits is still `COMPLETE`).
-  - `PARTIAL`: Screening ran on raw payment instruction names only because one or more counterparties had `counterparty_id IS NULL` (emit a screening-completeness caveat warning).
-- **Output Contract (`NegativeMediaOutput`, inherits `SubAgentBaseOutput`):**
+  - `PARTIAL`: Screening ran on raw payment instruction names because one or more counterparties had `counterparty_id IS NULL` (emit a screening-completeness caveat warning).
+- **State Contract (`NegativeMediaOutput`, inherits `SubAgentBaseOutput`):**
 ```yaml
-NegativeMediaHit:
+NegativeMediaHit(NestedRecordModel):
   article_id: str
   entity_name: str
   entity_details: str
@@ -135,7 +148,7 @@ NegativeMediaHit:
   published_at: str
   ingested_at: str
   entity_risk_profile: str
-  url: str                             # Pydantic alias "URL" with populate_by_name=True
+  url: str                             # Pydantic validation_alias AliasChoices("url", "URL")
 
 NegativeMediaOutput(SubAgentBaseOutput):
   screened_entities: list[str]
@@ -144,14 +157,20 @@ NegativeMediaOutput(SubAgentBaseOutput):
   typologies_detected: list[str]       # distinct non-"NONE" typologies from matched_articles
 ```
 
+### 2.5 `summary_agent` (`sub_agents/summary_agent/agent.py`)
+- **Role:** Validates all four investigative sub-agent outputs from session state, derives `AdvisorySignal` deterministically, builds `InvestigationDossier` with `disposition_authority = "HUMAN_REQUIRED"`, and synthesises a concise, evidence-cited L1/L2 investigator summary.
+- **Tool:** `build_investigation_dossier(tool_context: ToolContext) -> dict`
+  - If `alert_error` is set in state, returns `{"status": "ALERT_NOT_FOUND", "error": ...}`.
+  - Otherwise validates `auto_alert`, `customer_investigation`, `transaction_profile`, `negative_media`, and `audit_trail`, derives `advisory_signal`, constructs `InvestigationDossier`, writes `investigation_dossier` to `tool_context.state`, and returns the dossier dict.
+- **ADK `output_key`:** `"investigation_summary"`
+
 ---
 
 ## 3. Audit Trail & Final Dossier Contract
 
 ```yaml
-AuditStep:
+AuditStep(StrictModel):
   agent_name: str
-  execution_mode: ExecutionMode
   status: Literal["SUCCESS", "ERROR"]
   started_at: str                      # ISO-8601 UTC
   completed_at: str                    # ISO-8601 UTC
@@ -159,11 +178,10 @@ AuditStep:
   evidence_refs: list[EvidenceRef]
   warnings: list[str]
 
-InvestigationDossier:
+InvestigationDossier(StrictModel):
   dossier_id: str
   alert_id: str
   customer_id: str
-  execution_mode: ExecutionMode
   generated_at: str                    # ISO-8601 UTC
   disposition_authority: Literal["HUMAN_REQUIRED"] = "HUMAN_REQUIRED"
   advisory_signal: AdvisorySignal
@@ -178,19 +196,28 @@ InvestigationDossier:
 
 ---
 
-## 4. Deterministic Coordinator Orchestration & Advisory Rules
+## 4. Native ADK 2.0 Root `Workflow` & Session-State Orchestration
 
-1. **Alert Validation:** Look up `alert_id` in `alerts`. If not found, raise `AlertNotFoundError`.
-2. **Sub-Agent Execution (Fixed Order):**
-   1. `auto_alert_agent` (resolves `customer_id`, rule metadata, and `threshold_breach_ratio`)
-   2. `customer_investigation_agent` (resolves customer KYC profile, prior `smr` history, and mapped/unmapped counterparties)
-   3. `transaction_profiler_agent` (computes deterministic metrics and `property_*` flag summaries via `compute_transaction_profile`)
-   4. `negative_media_agent` (screens `[customer.display_name, *distinct_counterparty_names]`, carrying forward any unmapped-counterparty caveat)
-3. **Dual Execution Modes:**
-   - `offline`: Invokes the exact same read-only SQLite tools and deterministic dossier/summary builders with zero external API calls.
-   - `adk-gemini`: Wraps the exact same read-only tool callables in Google ADK 2.0 `LlmAgent` instances configured with Gemini Flash (default `gemini-3.8-flash`, configurable via `GEMINI_MODEL`), validating outputs against the Pydantic v2 contracts above.
-4. **Deterministic `AdvisorySignal` Derivation:**
+1. **Root Workflow Definition (`aml_tms_agent/agent.py`):**
+   - Calls `ensure_database_ready()` on load to ensure `data/aml_tms.db` exists and is seeded.
+   - Exports `root_agent = Workflow(name="aml_tms_investigation_workflow", edges=[...])` with five explicit sequential edges:
+     ```python
+     edges = [
+         (START, auto_alert_agent),
+         (auto_alert_agent, customer_investigation_agent),
+         (customer_investigation_agent, transaction_profiler_agent),
+         (transaction_profiler_agent, negative_media_agent),
+         (negative_media_agent, summary_agent),
+     ]
+     ```
+2. **Session-State Handoff Keys:**
+   - `auto_alert_agent` → writes `alert_id`, `customer_id`, `auto_alert`, `audit_trail` (or `alert_error`).
+   - `customer_investigation_agent` → reads `alert_id`, `customer_id`; writes `customer_investigation`, `screen_entities`, `unmapped_counterparties`, appends `audit_trail`.
+   - `transaction_profiler_agent` → reads `alert_id`; writes `transaction_profile`, appends `audit_trail`.
+   - `negative_media_agent` → reads `screen_entities`, `unmapped_counterparties`; writes `negative_media`, appends `audit_trail`.
+   - `summary_agent` → reads all four payloads + `audit_trail`; writes `investigation_dossier` and outputs `investigation_summary`.
+3. **Deterministic `AdvisorySignal` Derivation (`derive_advisory_signal`):**
    - **`INSUFFICIENT_DATA_ESCALATE`**: Any sub-agent reports `data_quality` in `{"PARTIAL", "UNAVAILABLE", "STALE"}` (e.g., unmapped `counterparty_id IS NULL` beneficiaries requiring human/KYC enrichment).
    - **`HIGH_PRIORITY_REVIEW`**: Data is `COMPLETE` and any high-risk indicator is present: `customer_investigation.prior_smr_count > 0`, non-empty `negative_media.typologies_detected`, `transaction_profile.near_threshold_txn_count >= 3`, `transaction_profile.extremerisk_country_txn_count > 0`, or (`transaction_profile.highrisk_country_txn_count > 0` and `auto_alert.threshold_breach_ratio >= 1.5`).
    - **`STANDARD_REVIEW`**: Otherwise (data is `COMPLETE` with no elevated multi-signal indicators).
-5. **Non-Disposition Enforcement (GR-01):** `InvestigationDossier.disposition_authority` is hardcoded to `"HUMAN_REQUIRED"` and extra fields are forbidden (`extra="forbid"`).
+4. **Non-Disposition Enforcement (`GR-01`):** `InvestigationDossier.disposition_authority` is hardcoded to `"HUMAN_REQUIRED"` and undeclared fields are forbidden (`extra="forbid"`).
