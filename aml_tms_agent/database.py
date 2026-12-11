@@ -6,6 +6,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from aml_tms_agent.config import get_db_path
+
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
 
@@ -397,4 +399,12 @@ def init_and_seed_database(db_path: str | Path, *, reset: bool = True) -> Path:
     finally:
         conn.close()
 
+    return resolved
+
+
+def ensure_database_ready(db_path: str | Path | None = None) -> Path:
+    """Ensure the SQLite database exists and is seeded, returning its resolved path."""
+    resolved = Path(db_path) if db_path is not None else get_db_path()
+    if not resolved.exists():
+        init_and_seed_database(resolved, reset=True)
     return resolved

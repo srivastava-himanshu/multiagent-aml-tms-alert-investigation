@@ -1,4 +1,4 @@
-"""Pydantic v2 data contracts matching specs/03_agent_contracts.md and GR-01..GR-04."""
+"""Pydantic v2 data contracts enforcing GR-01 through GR-04."""
 
 from __future__ import annotations
 
@@ -16,15 +16,8 @@ class AdvisorySignal(StrEnum):
     INSUFFICIENT_DATA_ESCALATE = "INSUFFICIENT_DATA_ESCALATE"
 
 
-class ExecutionMode(StrEnum):
-    """Supported execution backends."""
-
-    ADK_GEMINI = "adk-gemini"
-    OFFLINE = "offline"
-
-
 class DataQualityStatus(StrEnum):
-    """Data completeness and freshness status reported by each sub-agent."""
+    """Data completeness and reliability status emitted by each sub-agent."""
 
     COMPLETE = "COMPLETE"
     PARTIAL = "PARTIAL"
@@ -52,7 +45,7 @@ class StrictModel(BaseModel):
 
 
 class NestedRecordModel(StrictModel):
-    """Nested record model that tolerates LLM-hallucinated null extra keys while preserving GR-01."""
+    """Nested record model that strips null LLM noise keys while preserving GR-01."""
 
     @model_validator(mode="before")
     @classmethod
@@ -80,7 +73,10 @@ class EvidenceRef(NestedRecordModel):
     """Provenance pointer to an underlying SQLite record (GR-04)."""
 
     source_table: str = Field(
-        description="Source SQLite table (alerts, customers, transactions, alert_transaction_mapping, smr, negative_media)."
+        description=(
+            "Source SQLite table (alerts, customers, transactions, "
+            "alert_transaction_mapping, smr, negative_media)."
+        )
     )
     record_id: str = Field(description="Primary key or composite key of the cited record.")
     timestamp: str | None = Field(
@@ -89,40 +85,28 @@ class EvidenceRef(NestedRecordModel):
 
 
 class SubAgentBaseOutput(StrictModel):
-    """Common fields emitted by all four specialised investigation sub-agents."""
+    """Common fields emitted by all investigative sub-agents."""
 
-    agent_name: str = Field(description="Registered name of the specialised sub-agent.")
-    data_quality: DataQualityStatus = Field(
-        description="Completeness and reliability status of the evidence gathered."
-    )
-    warnings: list[str] = Field(
-        default_factory=list,
-        description="Data-quality, missing-counterparty, or screening caveats.",
-    )
-    evidence_refs: list[EvidenceRef] = Field(
-        default_factory=list,
-        description="Cited database records backing this sub-agent's findings.",
-    )
-    summary: str = Field(
-        description="Concise, objective, non-dispositional summary for L1/L2 investigators."
-    )
+    agent_name: str
+    data_quality: DataQualityStatus
+    warnings: list[str] = Field(default_factory=list)
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
+    summary: str
 
 
 class AutoAlertOutput(SubAgentBaseOutput):
-    """Output contract for auto_alert_agent (Alert & Rule Context Investigator)."""
+    """Output contract stored in session state by auto_alert_agent."""
 
-    alert_id: str = Field(description="Unique identifier of the TMS alert.")
-    customer_id: str = Field(description="Unique identifier of the alerted customer.")
-    rule_id: str = Field(description="Triggered AML TMS scenario/rule code.")
-    rule_name: str = Field(description="Human-readable name of the triggered rule.")
-    triggered_at: str = Field(description="ISO-8601 UTC alert generation timestamp.")
-    lookback_days: int = Field(ge=1, description="Rule evaluation lookback window in days.")
-    threshold_amount: float = Field(gt=0, description="Rule monetary threshold in AUD.")
-    observed_amount: float = Field(ge=0, description="Observed activity amount in window (AUD).")
-    threshold_breach_ratio: float = Field(
-        ge=0, description="Deterministic ratio observed_amount / threshold_amount (2 d.p.)."
-    )
-    alert_status: str = Field(description="Current TMS alert workflow status.")
+    alert_id: str
+    customer_id: str
+    rule_id: str
+    rule_name: str
+    triggered_at: str
+    lookback_days: int = Field(ge=1)
+    threshold_amount: float = Field(gt=0)
+    observed_amount: float = Field(ge=0)
+    threshold_breach_ratio: float = Field(ge=0)
+    alert_status: str
 
 
 class SmrRecord(NestedRecordModel):
@@ -145,7 +129,7 @@ class CounterpartySummary(NestedRecordModel):
 
 
 class CustomerInvestigationOutput(SubAgentBaseOutput):
-    """Output contract for customer_investigation_agent."""
+    """Output contract stored in session state by customer_investigation_agent."""
 
     customer_id: str
     display_name: str
@@ -161,29 +145,19 @@ class CustomerInvestigationOutput(SubAgentBaseOutput):
 
 
 class TransactionProfileOutput(SubAgentBaseOutput):
-    """Output contract for transaction_profiler_agent (GR-03 deterministic metrics)."""
+    """Output contract stored in session state by transaction_profiler_agent (GR-03)."""
 
-    txn_count: int = Field(ge=0, description="Holistic customer transactions in lookback window.")
-    alerted_txn_count: int = Field(
-        ge=0, description="Transactions linked via alert_transaction_mapping."
-    )
-    total_amount: float = Field(ge=0, description="Holistic total volume in lookback window (AUD).")
-    alerted_amount: float = Field(
-        ge=0, description="Total volume of transactions linked via alert_transaction_mapping (AUD)."
-    )
+    txn_count: int = Field(ge=0)
+    alerted_txn_count: int = Field(ge=0)
+    total_amount: float = Field(ge=0)
+    alerted_amount: float = Field(ge=0)
     inbound_amount: float = Field(ge=0)
     outbound_amount: float = Field(ge=0)
     avg_txn_amount: float = Field(ge=0)
     max_txn_amount: float = Field(ge=0)
-    volume_vs_expected_ratio: float = Field(
-        ge=0, description="Deterministic ratio total_amount / expected_monthly_volume (2 d.p.)."
-    )
-    txn_count_vs_expected_ratio: float = Field(
-        ge=0, description="Deterministic ratio txn_count / expected_monthly_txns (2 d.p.)."
-    )
-    near_threshold_txn_count: int = Field(
-        ge=0, description="Count of transactions with property_structured_txn == 'true'."
-    )
+    volume_vs_expected_ratio: float = Field(ge=0)
+    txn_count_vs_expected_ratio: float = Field(ge=0)
+    near_threshold_txn_count: int = Field(ge=0)
     cash_txn_count: int = Field(ge=0)
     highrisk_country_txn_count: int = Field(ge=0)
     extremerisk_country_txn_count: int = Field(ge=0)
@@ -212,7 +186,7 @@ class NegativeMediaHit(NestedRecordModel):
 
 
 class NegativeMediaOutput(SubAgentBaseOutput):
-    """Output contract for negative_media_agent."""
+    """Output contract stored in session state by negative_media_agent."""
 
     screened_entities: list[str] = Field(default_factory=list)
     matched_articles: list[NegativeMediaHit] = Field(default_factory=list)
@@ -224,7 +198,6 @@ class AuditStep(StrictModel):
     """Execution audit entry for one sub-agent run (GR-04)."""
 
     agent_name: str
-    execution_mode: ExecutionMode
     status: Literal["SUCCESS", "ERROR"]
     started_at: str
     completed_at: str
@@ -239,7 +212,6 @@ class InvestigationDossier(StrictModel):
     dossier_id: str
     alert_id: str
     customer_id: str
-    execution_mode: ExecutionMode
     generated_at: str
     disposition_authority: Literal["HUMAN_REQUIRED"] = "HUMAN_REQUIRED"
     advisory_signal: AdvisorySignal

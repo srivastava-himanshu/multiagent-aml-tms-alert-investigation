@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "multiagent-aml-tms-alert-investigation"
-version = "0.1.0"
-description = "Bounded, human-in-the-loop multi-agent AML TMS alert investigation prototype using Google ADK 2.0 and Gemini Flash."
+version = "0.2.0"
+description = "Native Google ADK 2.0 Workflow multi-agent AML TMS alert investigation prototype."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -19,13 +19,10 @@ dev = [
     "pytest>=8.0.0",
 ]
 
-[project.scripts]
-aml-investigate = "aml_tms.cli:main"
-
 [tool.setuptools.packages.find]
-where = ["src"]
+include = ["aml_tms_agent*"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-q"

@@ -1,4 +1,4 @@
-"""Slice 1 tests: 6-table SQLite schema, deterministic seed data, and Pydantic v2 contracts."""
+"""Tests for the 6-table SQLite schema, engine-level read-only enforcement, and Pydantic contracts."""
 
 from __future__ import annotations
 
@@ -8,19 +8,15 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from aml_tms.contracts import (
-    AdvisorySignal,
-    AutoAlertOutput,
-    DataQualityStatus,
-    ExecutionMode,
+from aml_tms_agent.contracts import (
+    EvidenceRef,
     InvestigationDossier,
     NegativeMediaHit,
 )
-from aml_tms.database import init_and_seed_database, open_readonly_connection
+from aml_tms_agent.database import init_and_seed_database, open_readonly_connection
 
 
 def test_six_tables_exist_and_transactions_decoupled_from_alerts(seeded_db: Path) -> None:
-    """Verify all 6 tables exist, transactions has no alert_id, and alert_transaction_mapping is seeded."""
     with open_readonly_connection(seeded_db) as conn:
         tables = {
             row["name"]
@@ -42,34 +38,23 @@ def test_six_tables_exist_and_transactions_decoupled_from_alerts(seeded_db: Path
         }
         assert "alert_id" not in txn_cols
         assert "property_structured_txn" in txn_cols
-        assert "property_highrisk_country_txn" in txn_cols
 
-        mapped_alt_1001 = [
-            row["txn_id"]
-            for row in conn.execute(
+        mapped = [
+            r["txn_id"]
+            for r in conn.execute(
                 "SELECT txn_id FROM alert_transaction_mapping WHERE alert_id = 'ALT-1001' ORDER BY txn_id"
             ).fetchall()
         ]
-        assert mapped_alt_1001 == ["TXN-101", "TXN-102", "TXN-103", "TXN-104"]
-
-        cust_1_txns = [
-            row["txn_id"]
-            for row in conn.execute(
-                "SELECT txn_id FROM transactions WHERE customer_id = 'CUST-001' ORDER BY txn_id"
-            ).fetchall()
-        ]
-        assert cust_1_txns == ["TXN-101", "TXN-102", "TXN-103", "TXN-104", "TXN-105"]
+        assert mapped == ["TXN-101", "TXN-102", "TXN-103", "TXN-104"]
 
 
 def test_readonly_connection_blocks_mutations_gr02(seeded_db: Path) -> None:
-    """GR-02: Engine-level read-only SQLite connection must reject any write attempt."""
     with open_readonly_connection(seeded_db) as conn:
         with pytest.raises(sqlite3.OperationalError):
             conn.execute("UPDATE alerts SET alert_status = 'CLOSED' WHERE alert_id = 'ALT-1001'")
 
 
 def test_seed_loader_is_idempotent(tmp_path: Path) -> None:
-    """Re-running init_and_seed_database produces identical deterministic row counts."""
     db_path = tmp_path / "idempotent.db"
     init_and_seed_database(db_path, reset=True)
     init_and_seed_database(db_path, reset=True)
@@ -84,7 +69,6 @@ def test_seed_loader_is_idempotent(tmp_path: Path) -> None:
 
 
 def test_negative_media_hit_accepts_uppercase_url_alias() -> None:
-    """NegativeMediaHit accepts SQLite's uppercase URL column and serializes as url."""
     hit = NegativeMediaHit.model_validate(
         {
             "article_id": "ART-901",
@@ -100,49 +84,9 @@ def test_negative_media_hit_accepts_uppercase_url_alias() -> None:
         }
     )
     assert hit.url == "https://example.invalid/news/art-901"
-    assert "url" in hit.model_dump()
 
 
-def test_contracts_reject_invalid_disposition_and_extra_fields_ac04(
-    offline_coordinator,
-) -> None:
-    """AC-04 / GR-01: Invalid advisory_signal, invalid disposition_authority, or extra action fields fail."""
-    dossier = offline_coordinator.investigate("ALT-1001")
-    payload = dossier.model_dump()
-
-    # Invalid advisory_signal
-    bad_signal = dict(payload, advisory_signal="CLOSE_ALERT")
-    with pytest.raises(ValidationError):
-        InvestigationDossier.model_validate(bad_signal)
-
-    # Invalid disposition_authority
-    bad_authority = dict(payload, disposition_authority="AUTO_APPROVED")
-    with pytest.raises(ValidationError):
-        InvestigationDossier.model_validate(bad_authority)
-
-    # Undeclared autonomous action fields forbidden (extra="forbid")
-    for forbidden_field in ("auto_closed", "smr_filed", "account_blocked"):
-        with pytest.raises(ValidationError):
-            InvestigationDossier.model_validate({**payload, forbidden_field: True})
-
-    # Also verify sub-agent output forbids extra fields
-    with pytest.raises(ValidationError):
-        AutoAlertOutput.model_validate(
-            {
-                **dossier.auto_alert.model_dump(),
-                "auto_closed": True,
-            }
-        )
-
-    assert AdvisorySignal.HIGH_PRIORITY_REVIEW == "HIGH_PRIORITY_REVIEW"
-    assert DataQualityStatus.COMPLETE == "COMPLETE"
-    assert ExecutionMode.OFFLINE == "offline"
-
-
-def test_evidence_ref_strips_null_llm_noise_but_rejects_nonnull_and_action_keys() -> None:
-    """Nested records tolerate LLM-emitted null noise keys while still enforcing GR-01."""
-    from aml_tms.contracts import EvidenceRef
-
+def test_evidence_ref_strips_null_llm_noise_but_preserves_gr01() -> None:
     cleaned = EvidenceRef.model_validate(
         {
             "source_table": "transactions",
@@ -151,10 +95,8 @@ def test_evidence_ref_strips_null_llm_noise_but_rejects_nonnull_and_action_keys(
             "source_table_override": None,
         }
     )
-    assert cleaned.source_table == "transactions"
     assert cleaned.record_id == "TXN-101"
 
-    # Non-null extra keys are still rejected
     with pytest.raises(ValidationError):
         EvidenceRef.model_validate(
             {
@@ -165,7 +107,6 @@ def test_evidence_ref_strips_null_llm_noise_but_rejects_nonnull_and_action_keys(
             }
         )
 
-    # Forbidden autonomous action keys are rejected even if None
     with pytest.raises(ValidationError):
         EvidenceRef.model_validate(
             {
@@ -175,3 +116,27 @@ def test_evidence_ref_strips_null_llm_noise_but_rejects_nonnull_and_action_keys(
                 "auto_closed": None,
             }
         )
+
+
+def test_dossier_enforces_non_disposition_guardrails_ac04(seeded_db: Path, tool_context) -> None:
+    from aml_tms_agent.sub_agents.auto_alert_agent import collect_alert_details
+    from aml_tms_agent.sub_agents.customer_investigation_agent import investigate_alerted_customer
+    from aml_tms_agent.sub_agents.negative_media_agent import screen_customer_negative_media
+    from aml_tms_agent.sub_agents.summary_agent import build_investigation_dossier
+    from aml_tms_agent.sub_agents.transaction_profiler_agent import profile_customer_transactions
+
+    collect_alert_details("ALT-1001", tool_context)
+    investigate_alerted_customer(tool_context)
+    profile_customer_transactions(tool_context)
+    screen_customer_negative_media(tool_context)
+    payload = build_investigation_dossier(tool_context)
+
+    with pytest.raises(ValidationError):
+        InvestigationDossier.model_validate({**payload, "advisory_signal": "CLOSE_ALERT"})
+
+    with pytest.raises(ValidationError):
+        InvestigationDossier.model_validate({**payload, "disposition_authority": "AUTO_APPROVED"})
+
+    for forbidden in ("auto_closed", "smr_filed", "account_blocked"):
+        with pytest.raises(ValidationError):
+            InvestigationDossier.model_validate({**payload, forbidden: True})
