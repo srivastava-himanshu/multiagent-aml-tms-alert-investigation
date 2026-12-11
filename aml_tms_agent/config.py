@@ -8,7 +8,7 @@ from pathlib import Path
 from google.adk.models import Gemini
 from google.genai import types
 
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_DB_PATH = Path("data") / "aml_tms.db"
 
 
