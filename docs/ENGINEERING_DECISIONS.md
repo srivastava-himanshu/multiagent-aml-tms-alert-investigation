@@ -15,4 +15,4 @@
 ## 4. Guardrails & Reliability by Construction
 - **GR-01:** `InvestigationDossier.disposition_authority` is locked to `Literal["HUMAN_REQUIRED"]`, `AdvisorySignal` permits only non-dispositional triage signals, and `ConfigDict(extra="forbid")` rejects undeclared action fields.
 - **GR-02:** All database reads open SQLite via `file:...?mode=ro` + `PRAGMA query_only = ON`.
-- **Resilience:** All sub-agents wrap Gemini Flash in `google.adk.models.Gemini` with `HttpRetryOptions` exponential backoff for transient `429`/`500`/`503`/`504` responses, and `GEMINI_MODEL` is configurable via environment variable (default `gemini-3.8-flash`).
+- **Resilience:** All sub-agents wrap Gemini Flash in `google.adk.models.Gemini` with `HttpRetryOptions` exponential backoff for transient `429`/`500`/`503`/`504` responses, and `GEMINI_MODEL` is configurable via environment variable (default `gemini-3.5-flash-lite`).
