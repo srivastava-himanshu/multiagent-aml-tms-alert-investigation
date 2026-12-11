@@ -30,14 +30,43 @@ SubAgentBaseOutput(StrictModel):
 
 Each sub-agent is defined declaratively at module level using `from google.adk.agents import Agent` inside its own independent folder (`aml_tms_agent/sub_agents/<agent_name>/agent.py`), with `disallow_transfer_to_parent=True`, `disallow_transfer_to_peers=True`, and a retry-configured `Gemini` model (`build_gemini_model()`).
 
+Every sub-agent tool below includes a **Code-LLM-verifiable Behavioral Tool Contract** (Signature, Preconditions, Read-Only Queries & Deterministic Math, Branch Postconditions, Session-State Writes, and Invariants) so any implementation or refactor can be validated line-by-line against this specification.
+
+---
+
 ### 2.1 `auto_alert_agent` (`sub_agents/auto_alert_agent/agent.py`)
 - **Role:** Collates triggered TMS alert metadata, rule parameters, and deterministic `threshold_breach_ratio` into session state.
-- **Tool:** `collect_alert_details(alert_id: str, tool_context: ToolContext) -> dict`
-  - Resets prior investigation session keys to isolate consecutive runs.
-  - Queries `alerts` (read-only) and computes `threshold_breach_ratio` using `Decimal` `ROUND_HALF_UP`.
-  - On missing alert: writes `alert_error` and returns `{"found": False, "alert_id": ..., "error": ...}`.
-  - On match: validates `AutoAlertOutput` and writes `alert_id`, `customer_id`, `auto_alert`, and `audit_auto_alert` to `tool_context.state`.
 - **ADK `output_key`:** `"auto_alert_summary"`
+
+#### Tool Contract: `collect_alert_details`
+- **Signature:** `collect_alert_details(alert_id: str, tool_context: ToolContext) -> dict[str, Any]`
+- **Inputs & Normalization:**
+  - `alert_id`: trimmed and uppercased (`alert_id.strip().upper()`).
+  - `tool_context`: ADK-injected `ToolContext` (hidden from Gemini tool schema).
+- **Step 1 — Session State Reset (Isolation Precondition):**
+  - Before querying SQLite, reset **all** prior investigation keys in `tool_context.state` to `None` so consecutive runs in the same session never leak stale data:
+    `["alert_error", "alert_id", "customer_id", "auto_alert", "customer_investigation", "screen_entities", "unmapped_counterparties", "transaction_profile", "negative_media", "investigation_dossier", "audit_auto_alert", "audit_customer_investigation", "audit_transaction_profiler", "audit_negative_media", "audit_trail"]`.
+- **Step 2 — Bounded Read-Only Lookup & Deterministic Math (`GR-02`, `GR-03`):**
+  - Capture `started_at = utc_now_iso()` and monotonic timer `t0 = time.perf_counter()`.
+  - Call `query_alert_context(normalized_id)` over an engine-enforced read-only SQLite connection (`mode=ro` + `PRAGMA query_only = ON`) reading `alerts` (`WHERE alert_id = ?`).
+  - Compute `threshold_breach_ratio = Decimal(observed_amount) / Decimal(threshold_amount)` rounded to 2 d.p. with `ROUND_HALF_UP`.
+  - Attach provenance `EvidenceRef(source_table="alerts", record_id=alert_id, timestamp=triggered_at)`.
+- **Step 3A — Error Path (`AlertNotFoundError`):**
+  - Write `tool_context.state["alert_error"] = str(exc)` and `tool_context.state["alert_id"] = normalized_id`.
+  - Return `{"found": False, "alert_id": normalized_id, "error": str(exc)}` (do **not** raise an unhandled exception to ADK; downstream sub-agents inspect `alert_error` and short-circuit).
+- **Step 3B — Success Path (Validation, Audit & State Postconditions):**
+  - Validate output via `AutoAlertOutput` (`agent_name="auto_alert_agent"`, `data_quality=DataQualityStatus.COMPLETE`, `warnings=[]`, `evidence_refs=[EvidenceRef.model_validate(ref) for ref in ctx["evidence_refs"]]`, objective non-dispositional `summary`).
+  - Construct `AuditStep` (`agent_name="auto_alert_agent"`, `status="SUCCESS"`, `started_at`, `completed_at=utc_now_iso()`, `duration_ms >= 0`, `evidence_refs`, `warnings`).
+  - Serialize via `payload = output.model_dump()`.
+  - Write to `tool_context.state`:
+    - `alert_id = output.alert_id`
+    - `customer_id = output.customer_id`
+    - `auto_alert = payload`
+    - `audit_auto_alert = audit_step.model_dump()`
+  - Return `payload`.
+- **Invariants:**
+  - Zero SQL writes (`GR-02`); no binary float `round()` (`GR-03`); never mutates shared `audit_trail` directly (writes disjoint `audit_auto_alert`); never emits disposition keywords (`GR-01`).
+
 - **State Contract (`AutoAlertOutput`, inherits `SubAgentBaseOutput`):**
 ```yaml
 AutoAlertOutput(SubAgentBaseOutput):
@@ -53,17 +82,42 @@ AutoAlertOutput(SubAgentBaseOutput):
   alert_status: str
 ```
 
+---
+
 ### 2.2 `customer_investigation_agent` (`sub_agents/customer_investigation_agent/agent.py`)
 - **Role:** Uses `customer_id` and `alert_id` from session state to retrieve the customer's KYC profile (`customers`), prior SMRs (`smr`), and alert-linked payment counterparties (`alert_transaction_mapping JOIN transactions`), flagging unmapped (`counterparty_id IS NULL`) beneficiaries.
-- **Tool:** `investigate_alerted_customer(tool_context: ToolContext) -> dict`
-  - Reads `alert_id`, `customer_id`, and `alert_error` from `tool_context.state`.
-  - Short-circuits with `{"skipped": True, ...}` if `alert_error` is present.
-  - Validates `CustomerInvestigationOutput`, writes `customer_investigation`, `screen_entities` (`[display_name, *distinct_counterparty_names]`), `unmapped_counterparties`, and `audit_customer_investigation` to `tool_context.state`.
 - **ADK `output_key`:** `"customer_investigation_summary"`
-- **Data Quality Rules:**
-  - `COMPLETE`: Customer exists and all alert counterparties have a non-null `counterparty_id`.
-  - `PARTIAL`: Customer exists, but one or more alerted payments have `counterparty_id IS NULL` (emit warning naming each unmapped counterparty).
-  - `UNAVAILABLE`: Customer record is missing.
+
+#### Tool Contract: `investigate_alerted_customer`
+- **Signature:** `investigate_alerted_customer(tool_context: ToolContext) -> dict[str, Any]`
+- **Session State Reads (Preconditions):**
+  - Reads `alert_error`, `alert_id`, and `customer_id` from `tool_context.state`.
+- **Step 1 — Short-Circuit Guard:**
+  - If `alert_error` is truthy or either `alert_id` or `customer_id` is missing, return `{"skipped": True, "reason": alert_error or "No valid alert_id/customer_id found in session state."}` without querying SQLite or writing state.
+- **Step 2 — Bounded Read-Only Queries (`GR-02`, `GR-03`):**
+  - Capture `started_at = utc_now_iso()` and `t0 = time.perf_counter()`.
+  - Call `query_customer_profile(customer_id)` (reads `customers`).
+  - Call `query_customer_smr_history(customer_id)` (reads `smr` ordered by `smr_date DESC, smr_id ASC`).
+  - Call `query_alert_counterparties(alert_id)` (joins `alert_transaction_mapping` and `transactions`, aggregating mapped counterparties with `Decimal` `ROUND_HALF_UP` totals and listing distinct `unmapped_counterparties` where `counterparty_id IS NULL`).
+- **Step 3 — Data Quality & Warning Derivation:**
+  - `UNAVAILABLE`: `profile["found"] is False` → append warning naming missing `customer_id`; fall back to `"UNKNOWN"` / `0.0` / `0` for profile fields.
+  - `PARTIAL`: `profile["found"] is True` and `unmapped_counterparties` is non-empty → append one explicit warning per unmapped counterparty name (`counterparty_id IS NULL`).
+  - `COMPLETE`: `profile["found"] is True` and `unmapped_counterparties` is empty.
+- **Step 4 — Validation, Audit & State Postconditions:**
+  - Combine and validate `evidence_refs` from `profile`, `smr_data`, and `cp_data` (`customers`, `smr`, `alert_transaction_mapping`, `transactions`).
+  - Validate `SmrRecord` items, `CounterpartySummary` items, and `CustomerInvestigationOutput`.
+  - Construct `AuditStep` (`agent_name="customer_investigation_agent"`, `status="SUCCESS"`, `duration_ms >= 0`).
+  - Build deduplicated `screen_entities = dedupe_preserve_order([output.display_name] + list(cp_data["distinct_counterparty_names"]))`.
+  - Serialize via `payload = output.model_dump()`.
+  - Write to `tool_context.state`:
+    - `customer_investigation = payload`
+    - `screen_entities = screen_entities`
+    - `unmapped_counterparties = list(output.unmapped_counterparties)`
+    - `audit_customer_investigation = audit_step.model_dump()`
+  - Return `payload`.
+- **Invariants:**
+  - Zero SQL writes (`GR-02`); counterparties are strictly scoped via `alert_transaction_mapping` (not unalerted customer transactions); writes disjoint `audit_customer_investigation`; never emits disposition keywords (`GR-01`).
+
 - **State Contract (`CustomerInvestigationOutput`, inherits `SubAgentBaseOutput`):**
 ```yaml
 SmrRecord(NestedRecordModel):
@@ -93,13 +147,38 @@ CustomerInvestigationOutput(SubAgentBaseOutput):
   unmapped_counterparties: list[str]
 ```
 
+---
+
 ### 2.3 `transaction_profiler_agent` (`sub_agents/transaction_profiler_agent/agent.py`)
-- **Role:** Profiles holistic customer activity across the alert's `lookback_days` window up to `triggered_at`, distinguishing alert-mapped transactions (`alert_transaction_mapping`) from unalerted baseline transactions and counting all 8 `property_*` boolean flags deterministically (`GR-03`).
-- **Tool:** `profile_customer_transactions(tool_context: ToolContext) -> dict`
-  - Reads `alert_id` and `alert_error` from `tool_context.state`.
-  - Computes all sums, ratios (`Decimal` `ROUND_HALF_UP`), breakdowns, and `property_*` flag counts in Python/SQL.
-  - Validates `TransactionProfileOutput` and writes `transaction_profile` and `audit_transaction_profiler` to `tool_context.state`.
+- **Role:** Profiles holistic customer activity across the alert's `lookback_days` window up to `triggered_at`, distinguishing alert-mapped transactions (`alert_transaction_mapping`) from unalerted baseline transactions and counting all 8 `property_*` boolean flags deterministically (`GR-03`). Executes **in parallel** with `negative_media_agent`.
 - **ADK `output_key`:** `"transaction_profile_summary"`
+
+#### Tool Contract: `profile_customer_transactions`
+- **Signature:** `profile_customer_transactions(tool_context: ToolContext) -> dict[str, Any]`
+- **Session State Reads (Preconditions):**
+  - Reads `alert_error` and `alert_id` from `tool_context.state`.
+- **Step 1 — Short-Circuit Guard:**
+  - If `alert_error` is truthy or `alert_id` is missing, return `{"skipped": True, "reason": alert_error or "No valid alert_id found in session state."}`.
+- **Step 2 — Bounded Read-Only Query & Deterministic Profiling (`GR-02`, `GR-03`):**
+  - Capture `started_at = utc_now_iso()` and `t0 = time.perf_counter()`.
+  - Call `query_transaction_profile(alert_id)`:
+    - Reads alert window (`triggered_at - lookback_days` to `triggered_at`) and customer baseline (`expected_monthly_volume`, `expected_monthly_txns`).
+    - Reads **holistic** `transactions` for `customer_id` within `[window_start, triggered_at]` AND mapped `txn_id`s from `alert_transaction_mapping`.
+    - Computes all totals, averages, ratios (`Decimal` `ROUND_HALF_UP`), sorted `channel_breakdown` / `country_breakdown`, `distinct_counterparty_count`, and counts of all 8 `"true"` `property_*` flags deterministically in Python.
+    - Attaches `EvidenceRef` for every profiled `transactions` row and `alert_transaction_mapping` link.
+- **Step 3 — Data Quality Derivation:**
+  - `UNAVAILABLE`: `txn_count == 0` → append warning that no customer transactions were found in the lookback window.
+  - `COMPLETE`: `txn_count > 0`.
+- **Step 4 — Validation, Audit & State Postconditions:**
+  - Validate `TransactionProfileOutput` and construct `AuditStep` (`agent_name="transaction_profiler_agent"`, `status="SUCCESS"`, `duration_ms >= 0`).
+  - Serialize via `payload = output.model_dump()`.
+  - Write to `tool_context.state`:
+    - `transaction_profile = payload`
+    - `audit_transaction_profiler = audit_step.model_dump()`
+  - Return `payload`.
+- **Invariants:**
+  - Zero SQL writes (`GR-02`); zero LLM arithmetic (`GR-03`); must have **zero read/write overlap** with `negative_media_agent` state keys so both parallel branches are race-free; writes disjoint `audit_transaction_profiler`.
+
 - **State Contract (`TransactionProfileOutput`, inherits `SubAgentBaseOutput`):**
 ```yaml
 TransactionProfileOutput(SubAgentBaseOutput):
@@ -126,16 +205,38 @@ TransactionProfileOutput(SubAgentBaseOutput):
   distinct_counterparty_count: int
 ```
 
+---
+
 ### 2.4 `negative_media_agent` (`sub_agents/negative_media_agent/agent.py`)
-- **Role:** Screens the alerted customer and distinct payment counterparty names against `negative_media`.
-- **Tool:** `screen_customer_negative_media(tool_context: ToolContext) -> dict`
-  - Reads `screen_entities`, `unmapped_counterparties`, and `alert_error` from `tool_context.state`.
-  - Runs case-insensitive exact matching against `negative_media.entity_name`.
-  - Validates `NegativeMediaOutput` and writes `negative_media` and `audit_negative_media` to `tool_context.state`.
+- **Role:** Screens the alerted customer and distinct payment counterparty names against `negative_media`. Executes **in parallel** with `transaction_profiler_agent`.
 - **ADK `output_key`:** `"negative_media_summary"`
-- **Data Quality Rules:**
-  - `COMPLETE`: All entities are mapped/resolved and screened cleanly (zero hits is still `COMPLETE`).
-  - `PARTIAL`: Screening ran on raw payment instruction names because one or more counterparties had `counterparty_id IS NULL` (emit a screening-completeness caveat warning).
+
+#### Tool Contract: `screen_customer_negative_media`
+- **Signature:** `screen_customer_negative_media(tool_context: ToolContext) -> dict[str, Any]`
+- **Session State Reads (Preconditions):**
+  - Reads `alert_error`, `screen_entities`, and `unmapped_counterparties` from `tool_context.state`.
+- **Step 1 — Short-Circuit Guard:**
+  - If `alert_error` is truthy or `screen_entities` is empty/missing, return `{"skipped": True, "reason": alert_error or "No screen_entities found in session state."}`.
+- **Step 2 — Bounded Read-Only Screening (`GR-02`):**
+  - Capture `started_at = utc_now_iso()` and `t0 = time.perf_counter()`.
+  - Call `query_negative_media(list(entity_names))`:
+    - Deduplicates and trims `entity_names` (case-insensitive, preserving order).
+    - Queries `negative_media` (`WHERE LOWER(entity_name) IN (...) ORDER BY published_at DESC, article_id ASC`).
+    - Collects distinct non-`"NONE"` `typologies_detected` and `EvidenceRef(source_table="negative_media", record_id=article_id, timestamp=published_at)`.
+- **Step 3 — Data Quality & Warning Derivation:**
+  - `PARTIAL`: `unmapped_counterparties` is non-empty → append screening-completeness caveat warning naming those unmapped counterparties (raw payment instruction names only).
+  - `COMPLETE`: `unmapped_counterparties` is empty (zero hits is still `COMPLETE`).
+- **Step 4 — Validation, Audit & State Postconditions:**
+  - Validate `NegativeMediaHit` items (accepting uppercase `URL` alias -> `url`) and `NegativeMediaOutput`.
+  - Construct `AuditStep` (`agent_name="negative_media_agent"`, `status="SUCCESS"`, `duration_ms >= 0`).
+  - Serialize via `payload = output.model_dump()`.
+  - Write to `tool_context.state`:
+    - `negative_media = payload`
+    - `audit_negative_media = audit_step.model_dump()`
+  - Return `payload`.
+- **Invariants:**
+  - Zero SQL writes (`GR-02`); must have **zero read/write overlap** with `transaction_profiler_agent` state keys so both parallel branches are race-free; writes disjoint `audit_negative_media`.
+
 - **State Contract (`NegativeMediaOutput`, inherits `SubAgentBaseOutput`):**
 ```yaml
 NegativeMediaHit(NestedRecordModel):
@@ -157,12 +258,33 @@ NegativeMediaOutput(SubAgentBaseOutput):
   typologies_detected: list[str]       # distinct non-"NONE" typologies from matched_articles
 ```
 
+---
+
 ### 2.5 `summary_agent` (`sub_agents/summary_agent/agent.py`)
-- **Role:** Validates all four investigative sub-agent outputs from session state, derives `AdvisorySignal` deterministically, builds `InvestigationDossier` with `disposition_authority = "HUMAN_REQUIRED"`, and synthesises a concise, evidence-cited L1/L2 investigator summary.
-- **Tool:** `build_investigation_dossier(tool_context: ToolContext) -> dict`
-  - If `alert_error` is set in state, returns `{"status": "ALERT_NOT_FOUND", "error": ...}`.
-  - Otherwise validates `auto_alert`, `customer_investigation`, `transaction_profile`, `negative_media`, and `audit_trail`, derives `advisory_signal`, constructs `InvestigationDossier`, writes `investigation_dossier` to `tool_context.state`, and returns the dossier dict.
+- **Role:** Runs strictly after `join_parallel_investigations` (`JoinNode`), validates all four investigative sub-agent outputs from session state, derives `AdvisorySignal` deterministically, builds `InvestigationDossier` with `disposition_authority = "HUMAN_REQUIRED"`, and synthesises a concise, evidence-cited L1/L2 investigator summary.
 - **ADK `output_key`:** `"investigation_summary"`
+
+#### Tool Contract: `build_investigation_dossier`
+- **Signature:** `build_investigation_dossier(tool_context: ToolContext) -> dict[str, Any]`
+- **Session State Reads (Preconditions):**
+  - Reads `alert_error`, `auto_alert`, `customer_investigation`, `transaction_profile`, `negative_media`, and the four per-agent audit keys (`audit_auto_alert`, `audit_customer_investigation`, `audit_transaction_profiler`, `audit_negative_media`).
+- **Step 1A — Missing Alert Path:**
+  - If `alert_error` is truthy, return `{"status": "ALERT_NOT_FOUND", "error": alert_error}` without creating an `InvestigationDossier`.
+- **Step 1B — Incomplete State Guard:**
+  - If any of `auto_alert`, `customer_investigation`, `transaction_profile`, or `negative_media` is missing from session state, return `{"status": "INCOMPLETE_STATE", "error": "One or more investigative sub-agents did not populate session state."}`.
+- **Step 2 — Contract Re-Validation & Canonical Audit Assembly (`GR-01`, `GR-04`):**
+  - Re-validate all four sub-agent dicts via `AutoAlertOutput.model_validate`, `CustomerInvestigationOutput.model_validate`, `TransactionProfileOutput.model_validate`, and `NegativeMediaOutput.model_validate`.
+  - Assemble `audit_trail` in **canonical order** `["audit_auto_alert", "audit_customer_investigation", "audit_transaction_profiler", "audit_negative_media"]`, validating each entry via `AuditStep.model_validate`, and write `tool_context.state["audit_trail"] = [step.model_dump() for step in audit_trail]`.
+- **Step 3 — Deterministic Signal, Warnings & Dossier Construction (`GR-01`, `GR-03`):**
+  - Aggregate deduplicated `warnings = dedupe_preserve_order(auto_alert.warnings + customer_inv.warnings + txn_profile.warnings + neg_media.warnings)`.
+  - Compute `advisory_signal = derive_advisory_signal(auto_alert, customer_inv, txn_profile, neg_media)`.
+  - Build non-dispositional `executive_summary` citing alert amounts/ratios, holistic vs. alerted profile counts, prior SMRs, negative media hits, and warnings.
+  - Construct `InvestigationDossier` with `dossier_id = f"DOS-{alert_id}-{uuid4[:8].upper()}"`, `generated_at = utc_now_iso()`, and hardcoded `disposition_authority = "HUMAN_REQUIRED"`.
+  - Serialize via `payload = dossier.model_dump()`, write `tool_context.state["investigation_dossier"] = payload`, and return `payload`.
+- **Invariants:**
+  - Never accesses SQLite directly (operates solely on validated session state).
+  - Canonical `audit_trail` order must be identical regardless of whether `transaction_profiler_agent` or `negative_media_agent` finishes first.
+  - Must strictly enforce `disposition_authority == "HUMAN_REQUIRED"` and forbid extra/autonomous action fields (`GR-01`).
 
 ---
 
