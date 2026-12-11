@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from google.adk.agents import LlmAgent
+from google.adk.agents import Agent
 from google.adk.tools import ToolContext
 
 from aml_tms_agent.config import build_gemini_model
@@ -126,28 +126,23 @@ def investigate_alerted_customer(tool_context: ToolContext) -> dict[str, Any]:
     return payload
 
 
-def build_customer_investigation_agent(model: str | None = None) -> LlmAgent:
-    """Create the independent Customer Investigator sub-agent."""
-    return LlmAgent(
-        name=AGENT_NAME,
-        model=build_gemini_model(model),
-        description=(
-            "Uses customer_id and alert_id from session state to retrieve KYC risk profile, "
-            "historical SMR filings, and mapped/unmapped payment counterparties."
-        ),
-        instruction=(
-            "You are the AML Customer Investigator sub-agent. Call "
-            "investigate_alerted_customer() immediately (it automatically reads customer_id "
-            "and alert_id from session state). If skipped due to a missing alert, note that "
-            "briefly. Otherwise summarise the customer's KYC profile, prior SMR history, "
-            "mapped counterparties, and any unmapped (NULL counterparty_id) caveats without "
-            "emitting any final disposition."
-        ),
-        tools=[investigate_alerted_customer],
-        output_key="customer_investigation_summary",
-        disallow_transfer_to_parent=True,
-        disallow_transfer_to_peers=True,
-    )
-
-
-customer_investigation_agent = build_customer_investigation_agent()
+customer_investigation_agent = Agent(
+    name=AGENT_NAME,
+    model=build_gemini_model(),
+    description=(
+        "Uses customer_id and alert_id from session state to retrieve KYC risk profile, "
+        "historical SMR filings, and mapped/unmapped payment counterparties."
+    ),
+    instruction=(
+        "You are the AML Customer Investigator sub-agent. Call "
+        "investigate_alerted_customer() immediately (it automatically reads customer_id "
+        "and alert_id from session state). If skipped due to a missing alert, note that "
+        "briefly. Otherwise summarise the customer's KYC profile, prior SMR history, "
+        "mapped counterparties, and any unmapped (NULL counterparty_id) caveats without "
+        "emitting any final disposition."
+    ),
+    tools=[investigate_alerted_customer],
+    output_key="customer_investigation_summary",
+    disallow_transfer_to_parent=True,
+    disallow_transfer_to_peers=True,
+)

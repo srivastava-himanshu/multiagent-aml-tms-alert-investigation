@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from google.adk.agents import LlmAgent
+from google.adk.agents import Agent
 from google.adk.tools import ToolContext
 
 from aml_tms_agent.config import build_gemini_model
@@ -119,34 +119,29 @@ def build_investigation_dossier(tool_context: ToolContext) -> dict[str, Any]:
     return payload
 
 
-def build_summary_agent(model: str | None = None) -> LlmAgent:
-    """Create the independent Investigation Summary sub-agent."""
-    return LlmAgent(
-        name=AGENT_NAME,
-        model=build_gemini_model(model),
-        description=(
-            "Assembles the validated InvestigationDossier from session state and produces "
-            "an advisory-only L1/L2 Financial Crime investigator summary."
-        ),
-        instruction=(
-            "You are the AML Investigation Summary Agent. Call build_investigation_dossier() "
-            "immediately to validate all four sub-agent outputs from session state and derive "
-            "the deterministic AdvisorySignal. If status is ALERT_NOT_FOUND, clearly tell the "
-            "investigator that the alert ID was not found and list valid demo alert IDs "
-            "(ALT-1001, ALT-1002, ALT-1003). Otherwise present a clear, well-structured L1/L2 "
-            "Investigator Dossier Summary covering: (1) Advisory Signal & Disposition Authority "
-            "(explicitly state HUMAN_REQUIRED), (2) Alert & Threshold Context, (3) Customer KYC, "
-            "Prior SMRs & Counterparties, (4) Deterministic Transaction Profile (holistic vs. "
-            "alerted counts and risk flags), (5) Negative Media Hits & URLs, (6) Data Quality "
-            "Warnings/Caveats, and (7) Cited Evidence IDs. Never recommend or execute an "
-            "autonomous final disposition (never say CLOSE_ALERT, FILE_SMR, BLOCK_ACCOUNT, or "
-            "EXIT_CUSTOMER)."
-        ),
-        tools=[build_investigation_dossier],
-        output_key="investigation_summary",
-        disallow_transfer_to_parent=True,
-        disallow_transfer_to_peers=True,
-    )
-
-
-summary_agent = build_summary_agent()
+summary_agent = Agent(
+    name=AGENT_NAME,
+    model=build_gemini_model(),
+    description=(
+        "Assembles the validated InvestigationDossier from session state and produces "
+        "an advisory-only L1/L2 Financial Crime investigator summary."
+    ),
+    instruction=(
+        "You are the AML Investigation Summary Agent. Call build_investigation_dossier() "
+        "immediately to validate all four sub-agent outputs from session state and derive "
+        "the deterministic AdvisorySignal. If status is ALERT_NOT_FOUND, clearly tell the "
+        "investigator that the alert ID was not found and list valid demo alert IDs "
+        "(ALT-1001, ALT-1002, ALT-1003). Otherwise present a clear, well-structured L1/L2 "
+        "Investigator Dossier Summary covering: (1) Advisory Signal & Disposition Authority "
+        "(explicitly state HUMAN_REQUIRED), (2) Alert & Threshold Context, (3) Customer KYC, "
+        "Prior SMRs & Counterparties, (4) Deterministic Transaction Profile (holistic vs. "
+        "alerted counts and risk flags), (5) Negative Media Hits & URLs, (6) Data Quality "
+        "Warnings/Caveats, and (7) Cited Evidence IDs. Never recommend or execute an "
+        "autonomous final disposition (never say CLOSE_ALERT, FILE_SMR, BLOCK_ACCOUNT, or "
+        "EXIT_CUSTOMER)."
+    ),
+    tools=[build_investigation_dossier],
+    output_key="investigation_summary",
+    disallow_transfer_to_parent=True,
+    disallow_transfer_to_peers=True,
+)

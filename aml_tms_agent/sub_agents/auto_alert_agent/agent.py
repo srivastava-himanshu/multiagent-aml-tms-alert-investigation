@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from google.adk.agents import LlmAgent
+from google.adk.agents import Agent
 from google.adk.tools import ToolContext
 
 from aml_tms_agent.config import build_gemini_model
@@ -88,28 +88,23 @@ def collect_alert_details(alert_id: str, tool_context: ToolContext) -> dict[str,
     return payload
 
 
-def build_auto_alert_agent(model: str | None = None) -> LlmAgent:
-    """Create the independent Auto Alert Investigator sub-agent."""
-    return LlmAgent(
-        name=AGENT_NAME,
-        model=build_gemini_model(model),
-        description=(
-            "Collates triggered TMS alert metadata, rule parameters, and deterministic "
-            "threshold breach ratio into session state for downstream investigation agents."
-        ),
-        instruction=(
-            "You are the AML Auto Alert Investigator sub-agent. Extract the TMS alert ID "
-            "(e.g., ALT-1001, ALT-1002, ALT-1003) from the user request and call "
-            "collect_alert_details(alert_id). If the tool returns found=False, report the "
-            "exact error concisely. Otherwise summarise the triggered rule, window, amounts, "
-            "and deterministic threshold_breach_ratio objectively without emitting any final "
-            "disposition."
-        ),
-        tools=[collect_alert_details],
-        output_key="auto_alert_summary",
-        disallow_transfer_to_parent=True,
-        disallow_transfer_to_peers=True,
-    )
-
-
-auto_alert_agent = build_auto_alert_agent()
+auto_alert_agent = Agent(
+    name=AGENT_NAME,
+    model=build_gemini_model(),
+    description=(
+        "Collates triggered TMS alert metadata, rule parameters, and deterministic "
+        "threshold breach ratio into session state for downstream investigation agents."
+    ),
+    instruction=(
+        "You are the AML Auto Alert Investigator sub-agent. Extract the TMS alert ID "
+        "(e.g., ALT-1001, ALT-1002, ALT-1003) from the user request and call "
+        "collect_alert_details(alert_id). If the tool returns found=False, report the "
+        "exact error concisely. Otherwise summarise the triggered rule, window, amounts, "
+        "and deterministic threshold_breach_ratio objectively without emitting any final "
+        "disposition."
+    ),
+    tools=[collect_alert_details],
+    output_key="auto_alert_summary",
+    disallow_transfer_to_parent=True,
+    disallow_transfer_to_peers=True,
+)

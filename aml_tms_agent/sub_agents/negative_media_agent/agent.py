@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from google.adk.agents import LlmAgent
+from google.adk.agents import Agent
 from google.adk.tools import ToolContext
 
 from aml_tms_agent.config import build_gemini_model
@@ -94,27 +94,22 @@ def screen_customer_negative_media(tool_context: ToolContext) -> dict[str, Any]:
     return payload
 
 
-def build_negative_media_agent(model: str | None = None) -> LlmAgent:
-    """Create the independent Negative Media Screener sub-agent."""
-    return LlmAgent(
-        name=AGENT_NAME,
-        model=build_gemini_model(model),
-        description=(
-            "Screens the alerted customer and payment counterparties from session state "
-            "against negative_media and stores matched articles and typologies in session state."
-        ),
-        instruction=(
-            "You are the AML Negative Media Screening sub-agent. Call "
-            "screen_customer_negative_media() immediately (it reads screen_entities and "
-            "unmapped_counterparties from session state). Summarise all screened entities, "
-            "matched article IDs, typologies, risk profiles, URLs, and any partial-screening "
-            "caveats objectively without emitting a final disposition."
-        ),
-        tools=[screen_customer_negative_media],
-        output_key="negative_media_summary",
-        disallow_transfer_to_parent=True,
-        disallow_transfer_to_peers=True,
-    )
-
-
-negative_media_agent = build_negative_media_agent()
+negative_media_agent = Agent(
+    name=AGENT_NAME,
+    model=build_gemini_model(),
+    description=(
+        "Screens the alerted customer and payment counterparties from session state "
+        "against negative_media and stores matched articles and typologies in session state."
+    ),
+    instruction=(
+        "You are the AML Negative Media Screening sub-agent. Call "
+        "screen_customer_negative_media() immediately (it reads screen_entities and "
+        "unmapped_counterparties from session state). Summarise all screened entities, "
+        "matched article IDs, typologies, risk profiles, URLs, and any partial-screening "
+        "caveats objectively without emitting a final disposition."
+    ),
+    tools=[screen_customer_negative_media],
+    output_key="negative_media_summary",
+    disallow_transfer_to_parent=True,
+    disallow_transfer_to_peers=True,
+)

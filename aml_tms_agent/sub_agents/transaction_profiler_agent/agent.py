@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from google.adk.agents import LlmAgent
+from google.adk.agents import Agent
 from google.adk.tools import ToolContext
 
 from aml_tms_agent.config import build_gemini_model
@@ -100,28 +100,23 @@ def profile_customer_transactions(tool_context: ToolContext) -> dict[str, Any]:
     return payload
 
 
-def build_transaction_profiler_agent(model: str | None = None) -> LlmAgent:
-    """Create the independent Deterministic Transaction Profiler sub-agent."""
-    return LlmAgent(
-        name=AGENT_NAME,
-        model=build_gemini_model(model),
-        description=(
-            "Profiles holistic and alert-mapped customer transaction behaviour using "
-            "deterministic Python/SQL aggregations (GR-03) and stores results in session state."
-        ),
-        instruction=(
-            "You are the AML Transaction Profiler sub-agent. Call "
-            "profile_customer_transactions() immediately (it reads alert_id from session state "
-            "and computes all metrics deterministically). Never perform independent arithmetic: "
-            "cite the exact counts, amounts, ratios, channel/country breakdowns, and property_* "
-            "flags returned by the tool, and write a concise behavioural narrative without "
-            "emitting a final disposition."
-        ),
-        tools=[profile_customer_transactions],
-        output_key="transaction_profile_summary",
-        disallow_transfer_to_parent=True,
-        disallow_transfer_to_peers=True,
-    )
-
-
-transaction_profiler_agent = build_transaction_profiler_agent()
+transaction_profiler_agent = Agent(
+    name=AGENT_NAME,
+    model=build_gemini_model(),
+    description=(
+        "Profiles holistic and alert-mapped customer transaction behaviour using "
+        "deterministic Python/SQL aggregations (GR-03) and stores results in session state."
+    ),
+    instruction=(
+        "You are the AML Transaction Profiler sub-agent. Call "
+        "profile_customer_transactions() immediately (it reads alert_id from session state "
+        "and computes all metrics deterministically). Never perform independent arithmetic: "
+        "cite the exact counts, amounts, ratios, channel/country breakdowns, and property_* "
+        "flags returned by the tool, and write a concise behavioural narrative without "
+        "emitting a final disposition."
+    ),
+    tools=[profile_customer_transactions],
+    output_key="transaction_profile_summary",
+    disallow_transfer_to_parent=True,
+    disallow_transfer_to_peers=True,
+)
