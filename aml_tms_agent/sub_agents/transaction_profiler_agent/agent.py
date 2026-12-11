@@ -94,9 +94,7 @@ def profile_customer_transactions(tool_context: ToolContext) -> dict[str, Any]:
 
     payload = output.model_dump()
     tool_context.state["transaction_profile"] = payload
-    trail = list(tool_context.state.get("audit_trail") or [])
-    trail.append(audit_step.model_dump())
-    tool_context.state["audit_trail"] = trail
+    tool_context.state["audit_transaction_profiler"] = audit_step.model_dump()
     return payload
 
 

@@ -6,7 +6,7 @@ Build a bounded, human-in-the-loop multi-agent investigation prototype for **AML
 ## 2. Scope & Non-Goals
 
 ### In Scope
-- **Native Google ADK 2.0 Root `Workflow`** (`aml_tms_agent/agent.py`, exporting `root_agent = Workflow(...)`) wiring five independent sub-agents via explicit sequential **`edges`**:
+- **Native Google ADK 2.0 Root `Workflow`** (`aml_tms_agent/agent.py`, exporting `root_agent = Workflow(...)`) wiring five independent sub-agents with sequential + parallel **`edges`** and a **`JoinNode`** barrier (`transaction_profiler_agent` and `negative_media_agent` execute concurrently after `customer_investigation_agent`):
   1. `auto_alert_agent` — Alert & Rule Context Investigation (writes `alert_id`, `customer_id`, `auto_alert` to session state)
   2. `customer_investigation_agent` — Customer KYC, Counterparty & Prior SMR Investigation (reads `customer_id` / `alert_id` from session state; writes `customer_investigation` & `screen_entities`)
   3. `transaction_profiler_agent` — Deterministic Behavioural & Anomaly Profiling (reads `alert_id` from session state; writes `transaction_profile`)
@@ -31,7 +31,7 @@ Build a bounded, human-in-the-loop multi-agent investigation prototype for **AML
 | **GR-01: Human Disposition Authority** | Agents produce **advisory signals and cited evidence only**. No agent or dossier may emit a final disposition (`CLOSE_ALERT`, `FILE_SMR`, `BLOCK_ACCOUNT`, `EXIT_CUSTOMER`). | Pydantic `Literal["HUMAN_REQUIRED"]` on `disposition_authority`, restricted `AdvisorySignal` enum (`HIGH_PRIORITY_REVIEW`, `STANDARD_REVIEW`, `INSUFFICIENT_DATA_ESCALATE`), and `ConfigDict(extra="forbid")`. |
 | **GR-02: Bounded Read-Only Tools** | Sub-agents may only invoke approved, read-only query/profiling functions scoped to the target `alert_id` / `customer_id` / entity list. | Engine-level read-only SQLite connections (`file:...?mode=ro` URI + `PRAGMA query_only = ON`) and zero mutation tools registered on any `Agent`. |
 | **GR-03: Deterministic Math Over LLM Arithmetic** | All transaction aggregations, velocity ratios, threshold comparisons, and structuring counts must be computed in Python/SQL tools, not by the LLM. | Deterministic `Decimal` (`ROUND_HALF_UP`) calculations inside read-only tools; validated Pydantic outputs are written directly to `ToolContext.state` so LLMs only synthesise narratives. |
-| **GR-04: End-to-End Audit & Provenance** | Every dossier must record which agents ran, timestamps, latency (`duration_ms`), warnings, and exact record IDs (`evidence_refs`) supporting each finding. | Each sub-agent tool appends a validated `AuditStep` to `session.state["audit_trail"]`, assembled into `InvestigationDossier.audit_trail` and verified by `pytest`. |
+| **GR-04: End-to-End Audit & Provenance** | Every dossier must record which agents ran, timestamps, latency (`duration_ms`), warnings, and exact record IDs (`evidence_refs`) supporting each finding. | Each sub-agent tool writes its own race-free `AuditStep` key (`audit_<agent>`) to `ToolContext.state`, assembled in canonical order into `InvestigationDossier.audit_trail` by `summary_agent` and verified by `pytest`. |
 
 ---
 
@@ -42,8 +42,10 @@ All future development and refactors **must** adhere to these ADK-native convent
 1. **Top-Level ADK Agent Package (`aml_tms_agent/`):**
    - Place the agent package directly at repository root (`aml_tms_agent/agent.py` + `aml_tms_agent/sub_agents/<name>/agent.py`) rather than nested under `src/` with custom runner/CLI entry points.
    - Launch in **single-agent mode** (`adk web aml_tms_agent`, `adk run aml_tms_agent`) so `AgentLoader` exposes only `aml_tms_agent` without listing non-agent repository folders (`specs/`, `tests/`, `docs/`) or requiring `PYTHONPATH` overrides.
-2. **ADK 2.0 `Workflow` with Sequential `edges` (No Deprecated `SequentialAgent`):**
-   - Define `root_agent = Workflow(name=..., edges=[(START, ...), ...])` using `google.adk.workflow.Workflow` and `START`.
+2. **ADK 2.0 `Workflow` with Parallel Fan-Out & `JoinNode` Barrier (No Deprecated `SequentialAgent`):**
+   - Define `root_agent = Workflow(name=..., edges=[(START, ...), ...])` using `google.adk.workflow.Workflow`, `START`, and `JoinNode`.
+   - Independent investigative branches (`transaction_profiler_agent` and `negative_media_agent`) fan out in parallel from `customer_investigation_agent` and synchronize at `join_parallel_investigations` (`JoinNode`) before `summary_agent` runs (never direct fan-in without `JoinNode`, which would trigger `summary_agent` twice).
+   - Parallel branches must write to disjoint session-state keys (including per-agent `audit_<agent>` keys) to avoid lost-update races.
    - `Workflow` inherits `BaseNode` and is discovered natively by `AgentLoader` when exported as `root_agent`. Do **not** use deprecated `SequentialAgent` or hand-rolled coordinator loops.
 3. **Declarative Module-Level `Agent` Definitions (No Factory Functions):**
    - Each independent sub-agent lives in its own folder under `aml_tms_agent/sub_agents/<sub_agent_name>/agent.py` and defines its agent declaratively at module top level:

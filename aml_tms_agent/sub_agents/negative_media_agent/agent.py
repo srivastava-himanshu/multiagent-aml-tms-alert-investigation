@@ -88,9 +88,7 @@ def screen_customer_negative_media(tool_context: ToolContext) -> dict[str, Any]:
 
     payload = output.model_dump()
     tool_context.state["negative_media"] = payload
-    trail = list(tool_context.state.get("audit_trail") or [])
-    trail.append(audit_step.model_dump())
-    tool_context.state["audit_trail"] = trail
+    tool_context.state["audit_negative_media"] = audit_step.model_dump()
     return payload
 
 

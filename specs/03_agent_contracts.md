@@ -36,7 +36,7 @@ Each sub-agent is defined declaratively at module level using `from google.adk.a
   - Resets prior investigation session keys to isolate consecutive runs.
   - Queries `alerts` (read-only) and computes `threshold_breach_ratio` using `Decimal` `ROUND_HALF_UP`.
   - On missing alert: writes `alert_error` and returns `{"found": False, "alert_id": ..., "error": ...}`.
-  - On match: validates `AutoAlertOutput` and writes `alert_id`, `customer_id`, `auto_alert`, and initial `audit_trail` to `tool_context.state`.
+  - On match: validates `AutoAlertOutput` and writes `alert_id`, `customer_id`, `auto_alert`, and `audit_auto_alert` to `tool_context.state`.
 - **ADK `output_key`:** `"auto_alert_summary"`
 - **State Contract (`AutoAlertOutput`, inherits `SubAgentBaseOutput`):**
 ```yaml
@@ -58,7 +58,7 @@ AutoAlertOutput(SubAgentBaseOutput):
 - **Tool:** `investigate_alerted_customer(tool_context: ToolContext) -> dict`
   - Reads `alert_id`, `customer_id`, and `alert_error` from `tool_context.state`.
   - Short-circuits with `{"skipped": True, ...}` if `alert_error` is present.
-  - Validates `CustomerInvestigationOutput`, writes `customer_investigation`, `screen_entities` (`[display_name, *distinct_counterparty_names]`), and `unmapped_counterparties` to `tool_context.state`, and appends its `AuditStep` to `audit_trail`.
+  - Validates `CustomerInvestigationOutput`, writes `customer_investigation`, `screen_entities` (`[display_name, *distinct_counterparty_names]`), `unmapped_counterparties`, and `audit_customer_investigation` to `tool_context.state`.
 - **ADK `output_key`:** `"customer_investigation_summary"`
 - **Data Quality Rules:**
   - `COMPLETE`: Customer exists and all alert counterparties have a non-null `counterparty_id`.
@@ -98,7 +98,7 @@ CustomerInvestigationOutput(SubAgentBaseOutput):
 - **Tool:** `profile_customer_transactions(tool_context: ToolContext) -> dict`
   - Reads `alert_id` and `alert_error` from `tool_context.state`.
   - Computes all sums, ratios (`Decimal` `ROUND_HALF_UP`), breakdowns, and `property_*` flag counts in Python/SQL.
-  - Validates `TransactionProfileOutput`, writes `transaction_profile` to `tool_context.state`, and appends its `AuditStep` to `audit_trail`.
+  - Validates `TransactionProfileOutput` and writes `transaction_profile` and `audit_transaction_profiler` to `tool_context.state`.
 - **ADK `output_key`:** `"transaction_profile_summary"`
 - **State Contract (`TransactionProfileOutput`, inherits `SubAgentBaseOutput`):**
 ```yaml
@@ -131,7 +131,7 @@ TransactionProfileOutput(SubAgentBaseOutput):
 - **Tool:** `screen_customer_negative_media(tool_context: ToolContext) -> dict`
   - Reads `screen_entities`, `unmapped_counterparties`, and `alert_error` from `tool_context.state`.
   - Runs case-insensitive exact matching against `negative_media.entity_name`.
-  - Validates `NegativeMediaOutput`, writes `negative_media` to `tool_context.state`, and appends its `AuditStep` to `audit_trail`.
+  - Validates `NegativeMediaOutput` and writes `negative_media` and `audit_negative_media` to `tool_context.state`.
 - **ADK `output_key`:** `"negative_media_summary"`
 - **Data Quality Rules:**
   - `COMPLETE`: All entities are mapped/resolved and screened cleanly (zero hits is still `COMPLETE`).
@@ -200,22 +200,24 @@ InvestigationDossier(StrictModel):
 
 1. **Root Workflow Definition (`aml_tms_agent/agent.py`):**
    - Calls `ensure_database_ready()` on load to ensure `data/aml_tms.db` exists and is seeded.
-   - Exports `root_agent = Workflow(name="aml_tms_investigation_workflow", edges=[...])` with five explicit sequential edges:
+   - Exports `root_agent = Workflow(name="aml_tms_investigation_workflow", edges=[...])` executing `transaction_profiler_agent` and `negative_media_agent` in parallel with a `JoinNode` barrier (`join_parallel_investigations`) before `summary_agent`:
      ```python
      edges = [
          (START, auto_alert_agent),
          (auto_alert_agent, customer_investigation_agent),
          (customer_investigation_agent, transaction_profiler_agent),
-         (transaction_profiler_agent, negative_media_agent),
-         (negative_media_agent, summary_agent),
+         (customer_investigation_agent, negative_media_agent),
+         (transaction_profiler_agent, join_parallel_investigations),
+         (negative_media_agent, join_parallel_investigations),
+         (join_parallel_investigations, summary_agent),
      ]
      ```
-2. **Session-State Handoff Keys:**
-   - `auto_alert_agent` → writes `alert_id`, `customer_id`, `auto_alert`, `audit_trail` (or `alert_error`).
-   - `customer_investigation_agent` → reads `alert_id`, `customer_id`; writes `customer_investigation`, `screen_entities`, `unmapped_counterparties`, appends `audit_trail`.
-   - `transaction_profiler_agent` → reads `alert_id`; writes `transaction_profile`, appends `audit_trail`.
-   - `negative_media_agent` → reads `screen_entities`, `unmapped_counterparties`; writes `negative_media`, appends `audit_trail`.
-   - `summary_agent` → reads all four payloads + `audit_trail`; writes `investigation_dossier` and outputs `investigation_summary`.
+2. **Session-State Handoff Keys (Disjoint & Parallel-Safe):**
+   - `auto_alert_agent` → resets all investigation keys; writes `alert_id`, `customer_id`, `auto_alert`, `audit_auto_alert` (or `alert_error`).
+   - `customer_investigation_agent` → reads `alert_id`, `customer_id`; writes `customer_investigation`, `screen_entities`, `unmapped_counterparties`, `audit_customer_investigation`.
+   - `transaction_profiler_agent` *(parallel branch A)* → reads `alert_id`; writes `transaction_profile`, `audit_transaction_profiler`.
+   - `negative_media_agent` *(parallel branch B)* → reads `screen_entities`, `unmapped_counterparties`; writes `negative_media`, `audit_negative_media`.
+   - `summary_agent` *(after `JoinNode`)* → reads all four payloads + per-agent `audit_*` keys, assembles `audit_trail` in canonical order, writes `investigation_dossier`, and outputs `investigation_summary`.
 3. **Deterministic `AdvisorySignal` Derivation (`derive_advisory_signal`):**
    - **`INSUFFICIENT_DATA_ESCALATE`**: Any sub-agent reports `data_quality` in `{"PARTIAL", "UNAVAILABLE", "STALE"}` (e.g., unmapped `counterparty_id IS NULL` beneficiaries requiring human/KYC enrichment).
    - **`HIGH_PRIORITY_REVIEW`**: Data is `COMPLETE` and any high-risk indicator is present: `customer_investigation.prior_smr_count > 0`, non-empty `negative_media.typologies_detected`, `transaction_profile.near_threshold_txn_count >= 3`, `transaction_profile.extremerisk_country_txn_count > 0`, or (`transaction_profile.highrisk_country_txn_count > 0` and `auto_alert.threshold_breach_ratio >= 1.5`).

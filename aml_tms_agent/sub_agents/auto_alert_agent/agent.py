@@ -33,6 +33,10 @@ def collect_alert_details(alert_id: str, tool_context: ToolContext) -> dict[str,
         "transaction_profile",
         "negative_media",
         "investigation_dossier",
+        "audit_auto_alert",
+        "audit_customer_investigation",
+        "audit_transaction_profiler",
+        "audit_negative_media",
         "audit_trail",
     ):
         tool_context.state[stale_key] = None
@@ -84,7 +88,7 @@ def collect_alert_details(alert_id: str, tool_context: ToolContext) -> dict[str,
     tool_context.state["alert_id"] = output.alert_id
     tool_context.state["customer_id"] = output.customer_id
     tool_context.state["auto_alert"] = payload
-    tool_context.state["audit_trail"] = [audit_step.model_dump()]
+    tool_context.state["audit_auto_alert"] = audit_step.model_dump()
     return payload
 
 

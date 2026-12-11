@@ -56,10 +56,11 @@ Every criterion below must be verified by automated `pytest` tests and native AD
 - **Given** any completed investigation run
 - **Then** `dossier.audit_trail` contains entries for all four investigative sub-agents (`auto_alert_agent`, `customer_investigation_agent`, `transaction_profiler_agent`, `negative_media_agent`), each with `status == "SUCCESS"`, `duration_ms >= 0`, and non-empty `evidence_refs` (when matching records exist).
 
-### AC-07: Native Google ADK 2.0 `Workflow`, Declarative `Agent` & `AgentLoader` Verification
+### AC-07: Native Google ADK 2.0 `Workflow`, Parallel Fan-Out / `JoinNode`, Declarative `Agent` & `AgentLoader` Verification
 - **Given** the `aml_tms_agent` package
 - **Then**:
-  - `aml_tms_agent.agent.root_agent` is a `google.adk.workflow.Workflow` with five exact sequential `edges`:
-    `(START, auto_alert_agent)` → `(auto_alert_agent, customer_investigation_agent)` → `(customer_investigation_agent, transaction_profiler_agent)` → `(transaction_profiler_agent, negative_media_agent)` → `(negative_media_agent, summary_agent)`.
+  - `aml_tms_agent.agent.root_agent` is a `google.adk.workflow.Workflow` with seven exact DAG `edges` executing `transaction_profiler_agent` and `negative_media_agent` in parallel and synchronizing at `join_parallel_investigations` (`JoinNode`) before `summary_agent`:
+    `(START, auto_alert_agent)` → `(auto_alert_agent, customer_investigation_agent)` → parallel `(customer_investigation_agent, transaction_profiler_agent)` & `(customer_investigation_agent, negative_media_agent)` → `join_parallel_investigations` → `summary_agent`.
+  - Parallel completion in either order produces an identical `InvestigationDossier` and canonical 4-step `audit_trail` with zero lost updates.
   - Each sub-agent is defined declaratively as `Agent(...)` in its own independent module under `aml_tms_agent/sub_agents/<name>/agent.py`, configured with `google.adk.models.Gemini` + `HttpRetryOptions` covering `429`/`503`, `disallow_transfer_to_parent=True`, `disallow_transfer_to_peers=True`, and `GEMINI_MODEL` environment override support.
   - `AgentLoader("aml_tms_agent").load_agent("aml_tms_agent")` discovers and loads `root_agent` cleanly, and `adk web aml_tms_agent` serves `GET /list-apps` (`["aml_tms_agent"]`) and `GET /dev-ui/` (`200`).

@@ -1,8 +1,8 @@
 # Engineering Decisions & Architectural Trade-Offs
 
-## 1. Native Google ADK 2.0 `Workflow` with Explicit Sequential Edges
-- **Decision:** Model the root orchestrator as a Google ADK 2.0 `Workflow` (`google.adk.workflow.Workflow`) connecting five independent sub-agents under `aml_tms_agent/sub_agents/` via explicit sequential `edges` (`START -> auto_alert_agent -> customer_investigation_agent -> transaction_profiler_agent -> negative_media_agent -> summary_agent`).
-- **Rationale:** Replaces deprecated `SequentialAgent` and custom Python orchestrators with ADK 2.0's native graph runtime, giving first-class `adk web` / `adk run` support, visual graph inspection, and deterministic step ordering required for regulated Financial Crime triage.
+## 1. Native Google ADK 2.0 `Workflow` with Parallel Fan-Out & `JoinNode` Barrier
+- **Decision:** Model the root orchestrator as a Google ADK 2.0 `Workflow` (`google.adk.workflow.Workflow`) connecting five independent sub-agents under `aml_tms_agent/sub_agents/`. After `auto_alert_agent` → `customer_investigation_agent`, `transaction_profiler_agent` and `negative_media_agent` fan out **in parallel** (they share no data dependencies) and synchronize at `join_parallel_investigations` (`JoinNode`) before invoking `summary_agent`.
+- **Rationale:** Cuts end-to-end latency by overlapping transaction profiling and adverse media screening, uses ADK 2.0's `JoinNode` to guarantee `summary_agent` executes exactly once after both branches finish, and eliminates shared-list race conditions by writing per-agent audit keys (`audit_auto_alert`, `audit_customer_investigation`, `audit_transaction_profiler`, `audit_negative_media`) assembled in canonical order.
 
 ## 2. Session-State Handoff & Deterministic Tool-Side Contract Validation
 - **Decision:** Each sub-agent's bounded read-only tool reads upstream identifiers (`alert_id`, `customer_id`, `screen_entities`) from `ToolContext.state`, performs deterministic SQLite queries and `Decimal` (`ROUND_HALF_UP`) math, validates its strict Pydantic v2 contract, and writes structured results + `AuditStep` entries back to session state. The LLM focuses strictly on invoking the tool and synthesising clear, objective narratives.

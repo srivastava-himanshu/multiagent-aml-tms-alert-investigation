@@ -71,7 +71,6 @@ def build_investigation_dossier(tool_context: ToolContext) -> dict[str, Any]:
     raw_customer = tool_context.state.get("customer_investigation")
     raw_profile = tool_context.state.get("transaction_profile")
     raw_media = tool_context.state.get("negative_media")
-    raw_trail = tool_context.state.get("audit_trail") or []
 
     if not all((raw_alert, raw_customer, raw_profile, raw_media)):
         return {
@@ -83,7 +82,20 @@ def build_investigation_dossier(tool_context: ToolContext) -> dict[str, Any]:
     customer_inv = CustomerInvestigationOutput.model_validate(raw_customer)
     txn_profile = TransactionProfileOutput.model_validate(raw_profile)
     neg_media = NegativeMediaOutput.model_validate(raw_media)
-    audit_trail = [AuditStep.model_validate(step) for step in raw_trail]
+
+    # Assemble race-free per-agent audit steps in canonical investigative order
+    audit_keys = (
+        "audit_auto_alert",
+        "audit_customer_investigation",
+        "audit_transaction_profiler",
+        "audit_negative_media",
+    )
+    audit_trail = [
+        AuditStep.model_validate(tool_context.state[key])
+        for key in audit_keys
+        if tool_context.state.get(key) is not None
+    ]
+    tool_context.state["audit_trail"] = [step.model_dump() for step in audit_trail]
 
     warnings = dedupe_preserve_order(
         auto_alert.warnings

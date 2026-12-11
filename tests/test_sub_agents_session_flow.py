@@ -136,3 +136,24 @@ def test_consecutive_alerts_in_same_session_do_not_leak_state(
     assert second.customer_investigation.prior_smr_count == 0
     assert second.negative_media.matched_article_ids == []
     assert second.advisory_signal == AdvisorySignal.STANDARD_REVIEW
+
+
+def test_parallel_branch_completion_order_is_race_free_and_deterministic(
+    seeded_db: Path, tool_context
+) -> None:
+    """Completing negative_media_agent before transaction_profiler_agent yields identical canonical audit_trail."""
+    collect_alert_details("ALT-1001", tool_context)
+    investigate_alerted_customer(tool_context)
+
+    # Reverse parallel branch completion order
+    screen_customer_negative_media(tool_context)
+    profile_customer_transactions(tool_context)
+
+    dossier = InvestigationDossier.model_validate(build_investigation_dossier(tool_context))
+    assert dossier.advisory_signal == AdvisorySignal.HIGH_PRIORITY_REVIEW
+    assert [step.agent_name for step in dossier.audit_trail] == [
+        "auto_alert_agent",
+        "customer_investigation_agent",
+        "transaction_profiler_agent",
+        "negative_media_agent",
+    ]

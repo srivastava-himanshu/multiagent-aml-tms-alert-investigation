@@ -8,15 +8,16 @@ All specifications live in [`specs/`](specs/) (`01_system_and_guardrails.md`, `0
 
 ## ADK 2.0 Architecture
 
-One root **`Workflow`** (`aml_tms_agent/agent.py`, exporting `root_agent`) orchestrates five independent, declaratively defined ADK `Agent(...)` sub-agents under `aml_tms_agent/sub_agents/` via explicit sequential **`edges`**, sharing validated state through ADK **session state (`ToolContext.state`)**:
+One root **`Workflow`** (`aml_tms_agent/agent.py`, exporting `root_agent`) orchestrates five independent, declaratively defined ADK `Agent(...)` sub-agents under `aml_tms_agent/sub_agents/` via explicit **`edges`** and a **`JoinNode`** barrier, executing **`transaction_profiler_agent`** and **`negative_media_agent`** concurrently in parallel over disjoint ADK **session state (`ToolContext.state`)** keys:
 
 ```text
 START
-  └─▶ auto_alert_agent              (reads alerts → resets state; writes alert_id, customer_id, auto_alert)
-        └─▶ customer_investigation_agent  (reads customer_id & alert_id → writes customer_investigation & screen_entities)
-              └─▶ transaction_profiler_agent (reads alert_id → writes deterministic holistic & alerted profile)
-                    └─▶ negative_media_agent    (reads screen_entities → writes adverse media hits & typologies)
-                          └─▶ summary_agent         (validates InvestigationDossier [HUMAN_REQUIRED] → investigator report)
+  └─▶ auto_alert_agent                  (reads alerts → resets state; writes alert_id, customer_id, auto_alert)
+        └─▶ customer_investigation_agent (reads customer_id & alert_id → writes customer_investigation & screen_entities)
+              ├─▶ transaction_profiler_agent (parallel: reads alert_id → writes holistic & alerted profile)
+              └─▶ negative_media_agent       (parallel: reads screen_entities → writes adverse media hits)
+                    └─▶ join_parallel_investigations (JoinNode barrier waits for both branches)
+                          └─▶ summary_agent          (validates InvestigationDossier [HUMAN_REQUIRED] → report)
 ```
 
 ### Project Layout
@@ -38,7 +39,7 @@ multiagent-aml-tms-alert-investigation/
 │       └── summary_agent/agent.py                # Declarative `summary_agent = Agent(...)`
 ├── specs/                            # Source-of-truth SDD specifications (01–04)
 ├── docs/ENGINEERING_DECISIONS.md     # Architectural rationale & trade-offs
-├── tests/                            # Automated pytest suite (14 tests, zero API keys required)
+├── tests/                            # Automated pytest suite (15 tests, zero API keys required)
 └── pyproject.toml
 ```
 
@@ -46,7 +47,7 @@ multiagent-aml-tms-alert-investigation/
 - **GR-01 (Human Disposition Authority):** `InvestigationDossier.disposition_authority` is locked to `Literal["HUMAN_REQUIRED"]`, `advisory_signal` is restricted to `HIGH_PRIORITY_REVIEW | STANDARD_REVIEW | INSUFFICIENT_DATA_ESCALATE`, and `ConfigDict(extra="forbid")` rejects autonomous disposition fields.
 - **GR-02 (Bounded Read-Only Tools):** All SQLite queries connect via URI `mode=ro` + `PRAGMA query_only = ON`.
 - **GR-03 (Deterministic Math):** All sums, ratios (`Decimal` `ROUND_HALF_UP`), holistic vs. alert-mapped counts, and `property_*` flag totals are computed deterministically in Python/SQL tools and persisted into session state.
-- **GR-04 (Audit & Provenance):** Every sub-agent appends an `AuditStep` with `evidence_refs` (`source_table`, `record_id`, `timestamp`) and `duration_ms` to `session.state["audit_trail"]`.
+- **GR-04 (Audit & Provenance):** Every sub-agent writes its own race-free `AuditStep` (`audit_<agent>`) with `evidence_refs` and `duration_ms` to `ToolContext.state`, assembled in canonical order into `InvestigationDossier.audit_trail` by `summary_agent`.
 
 ---
 

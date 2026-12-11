@@ -120,9 +120,7 @@ def investigate_alerted_customer(tool_context: ToolContext) -> dict[str, Any]:
     tool_context.state["customer_investigation"] = payload
     tool_context.state["screen_entities"] = screen_entities
     tool_context.state["unmapped_counterparties"] = list(output.unmapped_counterparties)
-    trail = list(tool_context.state.get("audit_trail") or [])
-    trail.append(audit_step.model_dump())
-    tool_context.state["audit_trail"] = trail
+    tool_context.state["audit_customer_investigation"] = audit_step.model_dump()
     return payload
 
 
