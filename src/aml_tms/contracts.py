@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 
 class AdvisorySignal(StrEnum):
@@ -32,13 +32,51 @@ class DataQualityStatus(StrEnum):
     STALE = "STALE"
 
 
+_FORBIDDEN_ACTION_KEYS = frozenset(
+    {
+        "auto_closed",
+        "smr_filed",
+        "account_blocked",
+        "close_alert",
+        "file_smr",
+        "block_account",
+        "exit_customer",
+    }
+)
+
+
 class StrictModel(BaseModel):
     """Base contract model forbidding undeclared/autonomous action fields (GR-01)."""
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
 
-class EvidenceRef(StrictModel):
+class NestedRecordModel(StrictModel):
+    """Nested record model that tolerates LLM-hallucinated null extra keys while preserving GR-01."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_null_llm_noise(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        allowed = set(cls.model_fields.keys())
+        for field_info in cls.model_fields.values():
+            if field_info.alias:
+                allowed.add(field_info.alias)
+            if isinstance(field_info.validation_alias, AliasChoices):
+                allowed.update(
+                    choice
+                    for choice in field_info.validation_alias.choices
+                    if isinstance(choice, str)
+                )
+        return {
+            key: value
+            for key, value in data.items()
+            if key in allowed or value is not None or key.lower() in _FORBIDDEN_ACTION_KEYS
+        }
+
+
+class EvidenceRef(NestedRecordModel):
     """Provenance pointer to an underlying SQLite record (GR-04)."""
 
     source_table: str = Field(
@@ -87,7 +125,7 @@ class AutoAlertOutput(SubAgentBaseOutput):
     alert_status: str = Field(description="Current TMS alert workflow status.")
 
 
-class SmrRecord(StrictModel):
+class SmrRecord(NestedRecordModel):
     """Historical Suspicious Matter Report (SMR) linked to a customer."""
 
     smr_id: str
@@ -96,7 +134,7 @@ class SmrRecord(StrictModel):
     smr_date: str
 
 
-class CounterpartySummary(StrictModel):
+class CounterpartySummary(NestedRecordModel):
     """Aggregated payment counterparty activity associated with an alert."""
 
     counterparty_id: str | None = None
@@ -158,7 +196,7 @@ class TransactionProfileOutput(SubAgentBaseOutput):
     distinct_counterparty_count: int = Field(ge=0)
 
 
-class NegativeMediaHit(StrictModel):
+class NegativeMediaHit(NestedRecordModel):
     """Matched adverse media record from negative_media."""
 
     article_id: str

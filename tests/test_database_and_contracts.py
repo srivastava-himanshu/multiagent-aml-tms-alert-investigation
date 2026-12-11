@@ -137,3 +137,41 @@ def test_contracts_reject_invalid_disposition_and_extra_fields_ac04(
     assert AdvisorySignal.HIGH_PRIORITY_REVIEW == "HIGH_PRIORITY_REVIEW"
     assert DataQualityStatus.COMPLETE == "COMPLETE"
     assert ExecutionMode.OFFLINE == "offline"
+
+
+def test_evidence_ref_strips_null_llm_noise_but_rejects_nonnull_and_action_keys() -> None:
+    """Nested records tolerate LLM-emitted null noise keys while still enforcing GR-01."""
+    from aml_tms.contracts import EvidenceRef
+
+    cleaned = EvidenceRef.model_validate(
+        {
+            "source_table": "transactions",
+            "record_id": "TXN-101",
+            "timestamp": "2026-11-26T09:15:00Z",
+            "source_table_override": None,
+        }
+    )
+    assert cleaned.source_table == "transactions"
+    assert cleaned.record_id == "TXN-101"
+
+    # Non-null extra keys are still rejected
+    with pytest.raises(ValidationError):
+        EvidenceRef.model_validate(
+            {
+                "source_table": "transactions",
+                "record_id": "TXN-101",
+                "timestamp": None,
+                "source_table_override": "other",
+            }
+        )
+
+    # Forbidden autonomous action keys are rejected even if None
+    with pytest.raises(ValidationError):
+        EvidenceRef.model_validate(
+            {
+                "source_table": "transactions",
+                "record_id": "TXN-101",
+                "timestamp": None,
+                "auto_closed": None,
+            }
+        )

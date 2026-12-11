@@ -123,9 +123,10 @@ def build_sub_agents(
             "compute_transaction_profile(alert_id) and return a valid TransactionProfileOutput "
             "JSON object. Set agent_name='transaction_profiler_agent'. Never perform independent "
             "arithmetic: copy every numeric count, sum, ratio, breakdown, and evidence_refs "
-            "verbatim from the tool output, set data_quality='COMPLETE' (or 'UNAVAILABLE' if "
-            "txn_count == 0), and write a concise behavioural narrative without emitting a final "
-            "case disposition."
+            "verbatim from the tool output, keeping only schema-defined keys (each evidence_ref "
+            "must contain only source_table, record_id, and timestamp). Set data_quality='COMPLETE' "
+            "(or 'UNAVAILABLE' if txn_count == 0), and write a concise behavioural narrative "
+            "without emitting a final case disposition."
         ),
         tools=[tools["compute_transaction_profile"]],
         output_schema=TransactionProfileOutput,
