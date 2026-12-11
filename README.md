@@ -24,8 +24,9 @@ START
 ```text
 multiagent-aml-tms-alert-investigation/
 ├── aml_tms_agent/
+│   ├── .env.example                  # Template — copy/rename to `.env` and add your Google API key
 │   ├── __init__.py                   # Exports `root_agent`
-│   ├── agent.py                      # Root ADK 2.0 Workflow (`root_agent`) with sequential edges
+│   ├── agent.py                      # Root ADK 2.0 Workflow (`root_agent`) with parallel fan-out & JoinNode
 │   ├── config.py                     # DB path, GEMINI_MODEL (default: gemini-3.5-flash-lite), HttpRetryOptions
 │   ├── contracts.py                  # Strict Pydantic v2 models (GR-01..GR-04, extra="forbid")
 │   ├── database.py                   # 6-table SQLite DDL (alert_transaction_mapping) + deterministic seeder
@@ -37,6 +38,7 @@ multiagent-aml-tms-alert-investigation/
 │       ├── transaction_profiler_agent/agent.py   # Declarative `transaction_profiler_agent = Agent(...)`
 │       ├── negative_media_agent/agent.py         # Declarative `negative_media_agent = Agent(...)`
 │       └── summary_agent/agent.py                # Declarative `summary_agent = Agent(...)`
+├── data/aml_tms.db                   # Pre-seeded synthetic SQLite demo database (shipped with repo)
 ├── specs/                            # Source-of-truth SDD specifications (01–04)
 ├── docs/ENGINEERING_DECISIONS.md     # Architectural rationale & trade-offs
 ├── tests/                            # Automated pytest suite (15 tests, zero API keys required)
@@ -58,13 +60,44 @@ multiagent-aml-tms-alert-investigation/
 pip install -e ".[dev]"
 ```
 
-### 2. Environment Variables
+### 2. Configure Your Google API Credentials (`aml_tms_agent/.env`)
+Google ADK (`adk web` and `adk run`) automatically loads `aml_tms_agent/.env` on startup.
+
+1. **Copy (or rename) `aml_tms_agent/.env.example` to `aml_tms_agent/.env`:**
+   ```powershell
+   # PowerShell
+   Copy-Item aml_tms_agent\.env.example aml_tms_agent\.env
+   ```
+   ```bash
+   # Bash / macOS / Linux
+   cp aml_tms_agent/.env.example aml_tms_agent/.env
+   ```
+2. **Open `aml_tms_agent/.env` and add your credentials:**
+   - **Option A — Google AI Studio (Gemini API Key, default):**
+     ```dotenv
+     GOOGLE_GENAI_USE_VERTEXAI=FALSE
+     GOOGLE_API_KEY=your-real-gemini-api-key
+     GEMINI_MODEL=gemini-3.5-flash-lite
+     ```
+   - **Option B — Google Cloud Vertex AI:** comment out `GOOGLE_API_KEY` and uncomment:
+     ```dotenv
+     GOOGLE_GENAI_USE_VERTEXAI=TRUE
+     GOOGLE_CLOUD_PROJECT=your-gcp-project-id
+     GOOGLE_CLOUD_LOCATION=us-central1
+     GEMINI_MODEL=gemini-3.5-flash-lite
+     ```
+   *(Note: `aml_tms_agent/.env` is listed in `.gitignore` so your API keys are never committed.)*
+
+### 3. Environment Variables Reference
 
 | Variable | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
-| `GOOGLE_API_KEY` | Yes (for live runs) | — | Gemini API key (keep in environment or gitignored `.env`, never commit) |
+| `GOOGLE_API_KEY` | Yes (AI Studio) | — | Gemini API key (configured in gitignored `aml_tms_agent/.env`) |
+| `GOOGLE_GENAI_USE_VERTEXAI` | No | `FALSE` | Set to `TRUE` to authenticate via Google Cloud Vertex AI instead of an API key |
+| `GOOGLE_CLOUD_PROJECT` | Yes (Vertex AI) | — | GCP project ID when `GOOGLE_GENAI_USE_VERTEXAI=TRUE` |
+| `GOOGLE_CLOUD_LOCATION` | Yes (Vertex AI) | `us-central1` | Vertex AI region when `GOOGLE_GENAI_USE_VERTEXAI=TRUE` |
 | `GEMINI_MODEL` | No | `gemini-3.5-flash-lite` | Gemini model ID used by all sub-agents (e.g., `gemini-3.5-flash-lite`, `gemini-2.5-flash-lite`) |
-| `AML_TMS_DB_PATH` | No | `data/aml_tms.db` | SQLite database path (auto-created and seeded on startup if missing) |
+| `AML_TMS_DB_PATH` | No | `data/aml_tms.db` | SQLite database path (pre-seeded DB ships in `data/aml_tms.db`, auto-recreated if missing) |
 
 All sub-agents wrap the Gemini model with `HttpRetryOptions(attempts=5, initial_delay=1.0, max_delay=16.0, exp_base=2.0, http_status_codes=[429, 500, 503, 504])` for automatic exponential-backoff retries on transient API spikes.
 
@@ -72,24 +105,35 @@ All sub-agents wrap the Gemini model with `HttpRetryOptions(attempts=5, initial_
 
 ## Running with Native Google ADK (`adk web` / `adk run`)
 
+Once `aml_tms_agent/.env` is configured, you can run `adk web` and `adk run` from **either** `aml_tms_agent/` (single-agent folder containing `agent.py`) **or** the repository root by passing `aml_tms_agent` as the target path:
+
+- **Option 1 (Inside `aml_tms_agent/`):** `cd aml_tms_agent`, then run `adk web --port 8000` or `adk run . "Investigate ALT-1001"`
+- **Option 2 (Repository root):** stay in `multiagent-aml-tms-alert-investigation/`, then run `adk web aml_tms_agent --port 8000` or `adk run aml_tms_agent "Investigate ALT-1001"`
+
+*(Avoid running bare `adk web` from the repository root without passing `aml_tms_agent`, as ADK will list non-agent directories like `specs` and `tests`.)*
+
 ### PowerShell
 ```powershell
-$env:GOOGLE_API_KEY = "your-gemini-api-key"
-# Optional: override the default model (gemini-3.5-flash-lite)
-# $env:GEMINI_MODEL = "gemini-3.5-flash-lite"
+# Option 1: Run from inside the aml_tms_agent folder (auto-loads .env)
+cd aml_tms_agent
+adk web --port 8000
+# or: adk run . "Investigate ALT-1001"
 
-# Launch ADK Web UI (single-agent mode — clean UI showing aml_tms_agent)
-adk web aml_tms_agent --port 8000
-
-# Or run directly in terminal via adk run
-adk run aml_tms_agent "Investigate ALT-1001"
+# Option 2: Run from the repository root by passing the agent folder
+# adk web aml_tms_agent --port 8000
+# adk run aml_tms_agent "Investigate ALT-1001"
 ```
 
 ### Bash / macOS / Linux
 ```bash
-export GOOGLE_API_KEY="your-gemini-api-key"
-adk web aml_tms_agent --port 8000
-# or: adk run aml_tms_agent "Investigate ALT-1001"
+# Option 1: Run from inside aml_tms_agent/ (auto-loads .env)
+cd aml_tms_agent
+adk web --port 8000
+# or: adk run . "Investigate ALT-1001"
+
+# Option 2: Run from the repository root
+# adk web aml_tms_agent --port 8000
+# adk run aml_tms_agent "Investigate ALT-1001"
 ```
 
 > **Windows PATH note:** If `adk` is not on your `PATH`, invoke it via `python -m google.adk.cli web aml_tms_agent --port 8000` (or the full path to `Scripts\adk.exe`).
@@ -98,7 +142,7 @@ adk web aml_tms_agent --port 8000
 
 ## Synthetic Demo Scenarios
 
-`data/aml_tms.db` is automatically created and seeded on startup with six tables (`customers`, `alerts`, `transactions`, `alert_transaction_mapping`, `smr`, `negative_media`) covering three demo scenarios:
+`data/aml_tms.db` ships pre-seeded with the repository (and is auto-created if deleted) with six tables (`customers`, `alerts`, `transactions`, `alert_transaction_mapping`, `smr`, `negative_media`) covering three demo scenarios:
 
 | Alert ID | Customer | Key Signals | Expected Advisory Signal |
 | :--- | :--- | :--- | :--- |

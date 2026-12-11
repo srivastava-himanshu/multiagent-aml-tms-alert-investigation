@@ -9,7 +9,8 @@ from google.adk.models import Gemini
 from google.genai import types
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_DB_PATH = Path("data") / "aml_tms.db"
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_DB_PATH = _PROJECT_ROOT / "data" / "aml_tms.db"
 
 
 def get_db_path() -> Path:
