@@ -99,7 +99,7 @@ Google ADK (`adk web` and `adk run`) automatically loads `aml_tms_agent/.env` on
 | `GEMINI_MODEL` | No | `gemini-3.5-flash-lite` | Gemini model ID used by all sub-agents (e.g., `gemini-3.5-flash-lite`, `gemini-2.5-flash-lite`) |
 | `AML_TMS_DB_PATH` | No | `data/aml_tms.db` | SQLite database path (pre-seeded DB ships in `data/aml_tms.db`, auto-recreated if missing) |
 
-All sub-agents wrap the Gemini model with `HttpRetryOptions(attempts=5, initial_delay=1.0, max_delay=16.0, exp_base=2.0, http_status_codes=[429, 500, 503, 504])` for automatic exponential-backoff retries on transient API spikes.
+All sub-agents wrap the Gemini model with `HttpRetryOptions(attempts=6, initial_delay=5.0, max_delay=35.0, exp_base=2.0, http_status_codes=[429, 500, 503, 504])` for automatic exponential-backoff retries that clear transient 429/503 API spikes and free-tier RPM cooldown windows.
 
 ---
 

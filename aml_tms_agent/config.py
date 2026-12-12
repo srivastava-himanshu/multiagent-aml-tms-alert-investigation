@@ -29,9 +29,9 @@ def build_gemini_model(model: str | None = None) -> Gemini:
     return Gemini(
         model=model_name,
         retry_options=types.HttpRetryOptions(
-            attempts=5,
-            initial_delay=1.0,
-            max_delay=16.0,
+            attempts=6,
+            initial_delay=5.0,
+            max_delay=35.0,
             exp_base=2.0,
             http_status_codes=[429, 500, 503, 504],
         ),

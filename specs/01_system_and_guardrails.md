@@ -62,7 +62,7 @@ All future development and refactors **must** adhere to these ADK-native convent
    - `auto_alert_agent`'s tool must reset prior investigation state keys at the start of each run so investigating multiple alerts in the same `adk web` session never leaks stale data.
    - If an unknown `alert_id` is requested, record `alert_error` in session state so downstream sub-agents short-circuit cleanly (`{"skipped": True}`) and `summary_agent` reports the missing alert gracefully.
 5. **Gemini Model Configuration & Resilience:**
-   - Wrap the model in `google.adk.models.Gemini(model=..., retry_options=types.HttpRetryOptions(attempts=5, initial_delay=1.0, max_delay=16.0, exp_base=2.0, http_status_codes=[429, 500, 503, 504]))` so transient capacity spikes (`503 UNAVAILABLE`) and burst rate limits (`429 RESOURCE_EXHAUSTED`) retry automatically.
+   - Wrap the model in `google.adk.models.Gemini(model=..., retry_options=types.HttpRetryOptions(attempts=6, initial_delay=5.0, max_delay=35.0, exp_base=2.0, http_status_codes=[429, 500, 503, 504]))` so transient capacity spikes (`503 UNAVAILABLE`) and free-tier RPM cooldown windows (`429 RESOURCE_EXHAUSTED`) retry automatically.
    - Keep the model ID configurable via `GEMINI_MODEL` environment variable (default configured in `aml_tms_agent/config.py`, e.g., `gemini-3.5-flash-lite` for higher free-tier RPM or `gemini-3.8-flash` for flagship reasoning).
 6. **Repository Hygiene & Secrets:**
    - Auto-seed `data/aml_tms.db` on startup via `ensure_database_ready()` if missing; keep `data/*.db`, `.adk/`, and `.env` in `.gitignore`.
