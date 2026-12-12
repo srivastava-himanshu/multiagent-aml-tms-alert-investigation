@@ -11,9 +11,9 @@ Build a bounded, human-in-the-loop multi-agent investigation prototype for **AML
   2. `customer_investigation_agent` — Customer KYC, Counterparty & Prior SMR Investigation (reads `customer_id` / `alert_id` from session state; writes `customer_investigation` & `screen_entities`)
   3. `transaction_profiler_agent` — Deterministic Behavioural & Anomaly Profiling (reads `alert_id` from session state; writes `transaction_profile`)
   4. `negative_media_agent` — Adverse Media & Typology Screening (reads `screen_entities` from session state; writes `negative_media`)
-  5. `summary_agent` — Investigation Dossier Assembly & L1/L2 Summary (validates all 4 session-state contracts, derives `AdvisorySignal`, enforces `HUMAN_REQUIRED`, and summarises findings)
-- **Native ADK Execution Only:** Executed directly via `adk web aml_tms_agent` and `adk run aml_tms_agent` (no custom CLI wrapper or separate `offline` coordinator runtime).
-- **Local SQLite Data Store:** 6-table relational store (`customers`, `alerts`, `transactions`, `alert_transaction_mapping`, `smr`, `negative_media`) auto-seeded deterministically with synthetic banking data (`data/aml_tms.db`).
+  5. `summary_agent` — Investigation Dossier Assembly, Artifact Export & L1/L2 Summary (validates all 4 session-state contracts, derives `AdvisorySignal`, enforces `HUMAN_REQUIRED`, exports `<dossier_id>.json` and `<dossier_id>.md` via ADK Artifacts + `outputs/`, and summarises findings)
+- **Native ADK Execution Only:** Executed directly via `adk web` / `adk run` from either inside `aml_tms_agent/` (`cd aml_tms_agent && adk web`) or the repository root (`adk web aml_tms_agent`) — no custom CLI wrapper or separate `offline` coordinator runtime.
+- **Local SQLite Data Store:** 6-table relational store (`customers`, `alerts`, `transactions`, `alert_transaction_mapping`, `smr`, `negative_media`) shipped pre-seeded in `data/aml_tms.db` (and auto-recreated deterministically if missing).
 - **Pydantic v2 Contracts:** Strict input/output models enforcing data-quality statuses, provenance (`evidence_refs`), and non-disposition rules (`GR-01`–`GR-04`).
 - **Automated Verification (`pytest`):** Unit and session-state integration tests validating SQLite read-only enforcement, deterministic math, guardrails, session isolation, and ADK 2.0 `Workflow` / `AgentLoader` wiring without requiring live API calls.
 
@@ -41,7 +41,8 @@ All future development and refactors **must** adhere to these ADK-native convent
 
 1. **Top-Level ADK Agent Package (`aml_tms_agent/`):**
    - Place the agent package directly at repository root (`aml_tms_agent/agent.py` + `aml_tms_agent/sub_agents/<name>/agent.py`) rather than nested under `src/` with custom runner/CLI entry points.
-   - Launch in **single-agent mode** (`adk web aml_tms_agent`, `adk run aml_tms_agent`) so `AgentLoader` exposes only `aml_tms_agent` without listing non-agent repository folders (`specs/`, `tests/`, `docs/`) or requiring `PYTHONPATH` overrides.
+   - Launch in **single-agent mode** either from inside `aml_tms_agent/` (`cd aml_tms_agent && adk web --port 8000` / `adk run . "Investigate ALT-1001"`) or from the repository root (`adk web aml_tms_agent --port 8000` / `adk run aml_tms_agent "Investigate ALT-1001"`) so `AgentLoader` exposes only `aml_tms_agent` without listing non-agent repository folders (`specs/`, `tests/`, `docs/`) or requiring `PYTHONPATH` overrides.
+   - Anchor default paths (`DEFAULT_DB_PATH`, `DEFAULT_OUTPUT_DIR`) to `<repo_root>` via `Path(__file__).resolve().parent.parent` so launching from either working directory resolves the exact same `data/aml_tms.db` and `outputs/` folder.
 2. **ADK 2.0 `Workflow` with Parallel Fan-Out & `JoinNode` Barrier (No Deprecated `SequentialAgent`):**
    - Define `root_agent = Workflow(name=..., edges=[(START, ...), ...])` using `google.adk.workflow.Workflow`, `START`, and `JoinNode`.
    - Independent investigative branches (`transaction_profiler_agent` and `negative_media_agent`) fan out in parallel from `customer_investigation_agent` and synchronize at `join_parallel_investigations` (`JoinNode`) before `summary_agent` runs (never direct fan-in without `JoinNode`, which would trigger `summary_agent` twice).
@@ -64,6 +65,7 @@ All future development and refactors **must** adhere to these ADK-native convent
 5. **Gemini Model Configuration & Resilience:**
    - Wrap the model in `google.adk.models.Gemini(model=..., retry_options=types.HttpRetryOptions(attempts=6, initial_delay=5.0, max_delay=35.0, exp_base=2.0, http_status_codes=[429, 500, 503, 504]))` so transient capacity spikes (`503 UNAVAILABLE`) and free-tier RPM cooldown windows (`429 RESOURCE_EXHAUSTED`) retry automatically.
    - Keep the model ID configurable via `GEMINI_MODEL` environment variable (default configured in `aml_tms_agent/config.py`, e.g., `gemini-3.5-flash-lite` for higher free-tier RPM or `gemini-3.8-flash` for flagship reasoning).
-6. **Repository Hygiene & Secrets:**
-   - Auto-seed `data/aml_tms.db` on startup via `ensure_database_ready()` if missing; keep `data/*.db`, `.adk/`, and `.env` in `.gitignore`.
+6. **Repository Hygiene, Artifacts & Secrets:**
+   - Ship the pre-seeded synthetic demo database `data/aml_tms.db` in git (auto-recreated via `ensure_database_ready()` if missing) and provide `aml_tms_agent/.env.example` as a safe configuration template.
+   - Keep `.adk/`, `outputs/`, and `aml_tms_agent/.env` in `.gitignore` (`summary_agent` exports downloadable `.json`/`.md` dossiers via ADK `save_artifact` and local `outputs/`, overridable via `AML_TMS_OUTPUT_DIR`).
    - Never hardcode or commit `GOOGLE_API_KEY` in code, specs, or `README.md`.

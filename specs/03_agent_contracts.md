@@ -44,8 +44,8 @@ Every sub-agent tool below includes a **Code-LLM-verifiable Behavioral Tool Cont
   - `alert_id`: trimmed and uppercased (`alert_id.strip().upper()`).
   - `tool_context`: ADK-injected `ToolContext` (hidden from Gemini tool schema).
 - **Step 1 — Session State Reset (Isolation Precondition):**
-  - Before querying SQLite, reset **all** prior investigation keys in `tool_context.state` to `None` so consecutive runs in the same session never leak stale data:
-    `["alert_error", "alert_id", "customer_id", "auto_alert", "customer_investigation", "screen_entities", "unmapped_counterparties", "transaction_profile", "negative_media", "investigation_dossier", "audit_auto_alert", "audit_customer_investigation", "audit_transaction_profiler", "audit_negative_media", "audit_trail"]`.
+  - Before querying SQLite, reset **all 17** prior investigation keys in `tool_context.state` to `None` so consecutive runs in the same session never leak stale data:
+    `["alert_error", "alert_id", "customer_id", "auto_alert", "customer_investigation", "screen_entities", "unmapped_counterparties", "transaction_profile", "negative_media", "investigation_dossier", "dossier_artifacts", "dossier_output_paths", "audit_auto_alert", "audit_customer_investigation", "audit_transaction_profiler", "audit_negative_media", "audit_trail"]`.
 - **Step 2 — Bounded Read-Only Lookup & Deterministic Math (`GR-02`, `GR-03`):**
   - Capture `started_at = utc_now_iso()` and monotonic timer `t0 = time.perf_counter()`.
   - Call `query_alert_context(normalized_id)` over an engine-enforced read-only SQLite connection (`mode=ro` + `PRAGMA query_only = ON`) reading `alerts` (`WHERE alert_id = ?`).
@@ -261,15 +261,15 @@ NegativeMediaOutput(SubAgentBaseOutput):
 ---
 
 ### 2.5 `summary_agent` (`sub_agents/summary_agent/agent.py`)
-- **Role:** Runs strictly after `join_parallel_investigations` (`JoinNode`), validates all four investigative sub-agent outputs from session state, derives `AdvisorySignal` deterministically, builds `InvestigationDossier` with `disposition_authority = "HUMAN_REQUIRED"`, and synthesises a concise, evidence-cited L1/L2 investigator summary.
+- **Role:** Runs strictly after `join_parallel_investigations` (`JoinNode`), validates all four investigative sub-agent outputs from session state, derives `AdvisorySignal` deterministically, builds `InvestigationDossier` with `disposition_authority = "HUMAN_REQUIRED"`, exports downloadable JSON + Markdown dossiers (ADK Artifacts and local `outputs/`), and synthesises a concise, evidence-cited L1/L2 investigator summary.
 - **ADK `output_key`:** `"investigation_summary"`
 
 #### Tool Contract: `build_investigation_dossier`
-- **Signature:** `build_investigation_dossier(tool_context: ToolContext) -> dict[str, Any]`
+- **Signature:** `async def build_investigation_dossier(tool_context: ToolContext) -> dict[str, Any]`
 - **Session State Reads (Preconditions):**
   - Reads `alert_error`, `auto_alert`, `customer_investigation`, `transaction_profile`, `negative_media`, and the four per-agent audit keys (`audit_auto_alert`, `audit_customer_investigation`, `audit_transaction_profiler`, `audit_negative_media`).
 - **Step 1A — Missing Alert Path:**
-  - If `alert_error` is truthy, return `{"status": "ALERT_NOT_FOUND", "error": alert_error}` without creating an `InvestigationDossier`.
+  - If `alert_error` is truthy, return `{"status": "ALERT_NOT_FOUND", "error": alert_error}` without creating an `InvestigationDossier` or writing artifacts.
 - **Step 1B — Incomplete State Guard:**
   - If any of `auto_alert`, `customer_investigation`, `transaction_profile`, or `negative_media` is missing from session state, return `{"status": "INCOMPLETE_STATE", "error": "One or more investigative sub-agents did not populate session state."}`.
 - **Step 2 — Contract Re-Validation & Canonical Audit Assembly (`GR-01`, `GR-04`):**
@@ -280,7 +280,15 @@ NegativeMediaOutput(SubAgentBaseOutput):
   - Compute `advisory_signal = derive_advisory_signal(auto_alert, customer_inv, txn_profile, neg_media)`.
   - Build non-dispositional `executive_summary` citing alert amounts/ratios, holistic vs. alerted profile counts, prior SMRs, negative media hits, and warnings.
   - Construct `InvestigationDossier` with `dossier_id = f"DOS-{alert_id}-{uuid4[:8].upper()}"`, `generated_at = utc_now_iso()`, and hardcoded `disposition_authority = "HUMAN_REQUIRED"`.
-  - Serialize via `payload = dossier.model_dump()`, write `tool_context.state["investigation_dossier"] = payload`, and return `payload`.
+- **Step 4 — Native ADK Artifact & Local Report Export:**
+  - Render `json_text = dossier.model_dump_json(indent=2)` and `markdown_text = _render_markdown_report(dossier)`.
+  - If `tool_context` exposes `save_artifact`, save `<dossier_id>.json` (`mime_type="application/json"`) and `<dossier_id>.md` (`mime_type="text/markdown"`) via `await tool_context.save_artifact(...)` (catching `ValueError` if no artifact service is active in minimal runner setups).
+  - Write local copies `<dossier_id>.json` and `<dossier_id>.md` into `get_output_dir()` (`AML_TMS_OUTPUT_DIR`, defaulting to `<repo_root>/outputs/`, gitignored).
+  - Serialize via `payload = dossier.model_dump()`, write to `tool_context.state`:
+    - `investigation_dossier = payload`
+    - `dossier_artifacts = saved_artifacts`
+    - `dossier_output_paths = {"json": str(json_path), "markdown": str(md_path)}`
+  - Return `payload`.
 - **Invariants:**
   - Never accesses SQLite directly (operates solely on validated session state).
   - Canonical `audit_trail` order must be identical regardless of whether `transaction_profiler_agent` or `negative_media_agent` finishes first.
@@ -339,7 +347,7 @@ InvestigationDossier(StrictModel):
    - `customer_investigation_agent` → reads `alert_id`, `customer_id`; writes `customer_investigation`, `screen_entities`, `unmapped_counterparties`, `audit_customer_investigation`.
    - `transaction_profiler_agent` *(parallel branch A)* → reads `alert_id`; writes `transaction_profile`, `audit_transaction_profiler`.
    - `negative_media_agent` *(parallel branch B)* → reads `screen_entities`, `unmapped_counterparties`; writes `negative_media`, `audit_negative_media`.
-   - `summary_agent` *(after `JoinNode`)* → reads all four payloads + per-agent `audit_*` keys, assembles `audit_trail` in canonical order, writes `investigation_dossier`, and outputs `investigation_summary`.
+   - `summary_agent` *(after `JoinNode`)* → reads all four payloads + per-agent `audit_*` keys, assembles `audit_trail` in canonical order, saves `<dossier_id>.json` / `.md` ADK artifacts and local files, writes `investigation_dossier`, `dossier_artifacts`, and `dossier_output_paths`, and outputs `investigation_summary`.
 3. **Deterministic `AdvisorySignal` Derivation (`derive_advisory_signal`):**
    - **`INSUFFICIENT_DATA_ESCALATE`**: Any sub-agent reports `data_quality` in `{"PARTIAL", "UNAVAILABLE", "STALE"}` (e.g., unmapped `counterparty_id IS NULL` beneficiaries requiring human/KYC enrichment).
    - **`HIGH_PRIORITY_REVIEW`**: Data is `COMPLETE` and any high-risk indicator is present: `customer_investigation.prior_smr_count > 0`, non-empty `negative_media.typologies_detected`, `transaction_profile.near_threshold_txn_count >= 3`, `transaction_profile.extremerisk_country_txn_count > 0`, or (`transaction_profile.highrisk_country_txn_count > 0` and `auto_alert.threshold_breach_ratio >= 1.5`).

@@ -41,7 +41,7 @@ multiagent-aml-tms-alert-investigation/
 ├── data/aml_tms.db                   # Pre-seeded synthetic SQLite demo database (shipped with repo)
 ├── specs/                            # Source-of-truth SDD specifications (01–04)
 ├── docs/ENGINEERING_DECISIONS.md     # Architectural rationale & trade-offs
-├── tests/                            # Automated pytest suite (15 tests, zero API keys required)
+├── tests/                            # Automated pytest suite (16 tests, zero API keys required)
 └── pyproject.toml
 ```
 

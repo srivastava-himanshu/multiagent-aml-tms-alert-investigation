@@ -64,3 +64,10 @@ Every criterion below must be verified by automated `pytest` tests and native AD
   - Parallel completion in either order produces an identical `InvestigationDossier` and canonical 4-step `audit_trail` with zero lost updates.
   - Each sub-agent is defined declaratively as `Agent(...)` in its own independent module under `aml_tms_agent/sub_agents/<name>/agent.py`, configured with `google.adk.models.Gemini` + `HttpRetryOptions` covering `429`/`503`, `disallow_transfer_to_parent=True`, `disallow_transfer_to_peers=True`, and `GEMINI_MODEL` environment override support.
   - `AgentLoader("aml_tms_agent").load_agent("aml_tms_agent")` discovers and loads `root_agent` cleanly, and `adk web aml_tms_agent` serves `GET /list-apps` (`["aml_tms_agent"]`) and `GET /dev-ui/` (`200`).
+
+### AC-08: Native ADK Artifact & Local Report Export
+- **Given** a completed investigation run (e.g. `ALT-1001`)
+- **When** `build_investigation_dossier` finishes
+- **Then**:
+  - Both `<dossier_id>.json` (`application/json`) and `<dossier_id>.md` (`text/markdown`) are saved as ADK Artifacts via `tool_context.save_artifact(...)` and recorded in `session.state["dossier_artifacts"]`.
+  - Matching local files are written under `get_output_dir()` (`AML_TMS_OUTPUT_DIR`, defaulting to `<repo_root>/outputs/`), recorded in `session.state["dossier_output_paths"]`, and contain the validated `alert_id`, `advisory_signal`, and `HUMAN_REQUIRED` disposition authority.
