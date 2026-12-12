@@ -11,11 +11,17 @@ from google.genai import types
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = _PROJECT_ROOT / "data" / "aml_tms.db"
+DEFAULT_OUTPUT_DIR = _PROJECT_ROOT / "outputs"
 
 
 def get_db_path() -> Path:
     """Resolve the active SQLite database path from environment or default."""
     return Path(os.getenv("AML_TMS_DB_PATH", str(DEFAULT_DB_PATH)))
+
+
+def get_output_dir() -> Path:
+    """Resolve the local directory for exported investigation dossiers."""
+    return Path(os.getenv("AML_TMS_OUTPUT_DIR", str(DEFAULT_OUTPUT_DIR)))
 
 
 def get_gemini_model_name() -> str:

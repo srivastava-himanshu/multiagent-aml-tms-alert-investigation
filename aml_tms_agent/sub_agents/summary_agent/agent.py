@@ -1,4 +1,4 @@
-"""Sub-Agent 5: Investigation Summary Agent (assembles validated InvestigationDossier & narrative)."""
+"""Sub-Agent 5: Investigation Summary Agent (assembles validated InvestigationDossier & artifacts)."""
 
 from __future__ import annotations
 
@@ -7,8 +7,9 @@ from typing import Any
 
 from google.adk.agents import Agent
 from google.adk.tools import ToolContext
+from google.genai import types
 
-from aml_tms_agent.config import build_gemini_model
+from aml_tms_agent.config import build_gemini_model, get_output_dir
 from aml_tms_agent.contracts import (
     AdvisorySignal,
     AuditStep,
@@ -61,8 +62,85 @@ def _build_executive_summary(
     return " ".join(parts)
 
 
-def build_investigation_dossier(tool_context: ToolContext) -> dict[str, Any]:
-    """Validate all 4 sub-agent session state outputs, derive AdvisorySignal, and build InvestigationDossier."""
+def _render_markdown_report(dossier: InvestigationDossier) -> str:
+    """Render a clean Markdown investigator dossier for artifact download and archival."""
+    aa = dossier.auto_alert
+    ci = dossier.customer_investigation
+    tp = dossier.transaction_profile
+    nm = dossier.negative_media
+
+    lines = [
+        f"# AML TMS Investigation Dossier — `{dossier.dossier_id}`",
+        "",
+        "| Field | Value |",
+        "| :--- | :--- |",
+        f"| **Alert ID** | `{dossier.alert_id}` (`{aa.rule_id}` — {aa.rule_name}) |",
+        f"| **Customer** | {ci.display_name} (`{ci.customer_id}` \\| {ci.segment} \\| KYC: {ci.kyc_risk_rating}) |",
+        f"| **Generated At (UTC)** | `{dossier.generated_at}` |",
+        f"| **Advisory Signal** | **`{dossier.advisory_signal.value}`** |",
+        f"| **Disposition Authority** | **`{dossier.disposition_authority}`** *(Advisory only — human decision required)* |",
+        "",
+        "## 1. Executive Summary",
+        dossier.executive_summary,
+        "",
+        "## 2. Alert & Threshold Context (`auto_alert_agent`)",
+        f"- **Data Quality:** `{aa.data_quality.value}`",
+        f"- **Lookback Window:** {aa.lookback_days} days ending `{aa.triggered_at}`",
+        f"- **Observed vs. Threshold:** AUD {aa.observed_amount:,.2f} / AUD {aa.threshold_amount:,.2f} (`{aa.threshold_breach_ratio:.2f}x`)",
+        "",
+        "## 3. Customer, Counterparties & Prior SMRs (`customer_investigation_agent`)",
+        f"- **Data Quality:** `{ci.data_quality.value}`",
+        f"- **Declared Baseline:** AUD {ci.expected_monthly_volume:,.2f}/mo ({ci.expected_monthly_txns} txns/mo)",
+        f"- **Prior SMRs:** {ci.prior_smr_count} ({', '.join(ci.prior_smr_ids) or 'None'})",
+        f"- **Mapped Counterparties:** {', '.join(f'{c.counterparty_name} [{c.counterparty_id}]' for c in ci.mapped_counterparties) or 'None'}",
+        f"- **Unmapped Counterparties (`NULL` ID):** {', '.join(ci.unmapped_counterparties) or 'None'}",
+        "",
+        "## 4. Deterministic Transaction Profile (`transaction_profiler_agent`)",
+        f"- **Data Quality:** `{tp.data_quality.value}`",
+        f"- **Holistic Activity:** {tp.txn_count} txn(s), AUD {tp.total_amount:,.2f} (`{tp.volume_vs_expected_ratio:.2f}x` expected monthly volume)",
+        f"- **Alert-Mapped Activity:** {tp.alerted_txn_count} txn(s), AUD {tp.alerted_amount:,.2f}",
+        (
+            f"- **Risk Flags:** structured=`{tp.near_threshold_txn_count}`, wire=`{tp.wire_txn_count}`, "
+            f"international=`{tp.international_txn_count}`, highrisk_country=`{tp.highrisk_country_txn_count}`, "
+            f"extremerisk_country=`{tp.extremerisk_country_txn_count}`, cash=`{tp.cash_txn_count}`"
+        ),
+        "",
+        "## 5. Negative Media Screening (`negative_media_agent`)",
+        f"- **Data Quality:** `{nm.data_quality.value}`",
+        f"- **Screened Entities:** {', '.join(nm.screened_entities) or 'None'}",
+        f"- **Matched Articles:** {', '.join(nm.matched_article_ids) or 'None'}",
+        f"- **Typologies Detected:** {', '.join(nm.typologies_detected) or 'None'}",
+    ]
+    for art in nm.matched_articles:
+        lines.append(
+            f"  - **`{art.article_id}`** ({art.entity_name} — `{art.typology}`): {art.headline} ({art.url})"
+        )
+
+    lines.extend(["", "## 6. Warnings & Data Quality Caveats"])
+    if dossier.warnings:
+        for warn in dossier.warnings:
+            lines.append(f"- {warn}")
+    else:
+        lines.append("- None")
+
+    lines.extend(
+        [
+            "",
+            "## 7. Audit Trail",
+            "| Sub-Agent | Status | Duration (ms) | Evidence Refs |",
+            "| :--- | :---: | :---: | :---: |",
+        ]
+    )
+    for step in dossier.audit_trail:
+        lines.append(
+            f"| `{step.agent_name}` | `{step.status}` | {step.duration_ms} | {len(step.evidence_refs)} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+async def build_investigation_dossier(tool_context: ToolContext) -> dict[str, Any]:
+    """Validate all 4 sub-agent state outputs, derive AdvisorySignal, and export JSON + Markdown artifacts."""
     alert_error = tool_context.state.get("alert_error")
     if alert_error:
         return {"status": "ALERT_NOT_FOUND", "error": alert_error}
@@ -126,8 +204,50 @@ def build_investigation_dossier(tool_context: ToolContext) -> dict[str, Any]:
         audit_trail=audit_trail,
     )
 
+    json_text = dossier.model_dump_json(indent=2)
+    markdown_text = _render_markdown_report(dossier)
+    json_filename = f"{dossier.dossier_id}.json"
+    md_filename = f"{dossier.dossier_id}.md"
+
+    # 1. Save as native ADK Artifacts (visible in ADK Web UI 'Artifacts' tab for one-click download)
+    saved_artifacts: list[str] = []
+    if hasattr(tool_context, "save_artifact"):
+        try:
+            await tool_context.save_artifact(
+                filename=json_filename,
+                artifact=types.Part.from_bytes(
+                    data=json_text.encode("utf-8"),
+                    mime_type="application/json",
+                ),
+            )
+            saved_artifacts.append(json_filename)
+            await tool_context.save_artifact(
+                filename=md_filename,
+                artifact=types.Part.from_bytes(
+                    data=markdown_text.encode("utf-8"),
+                    mime_type="text/markdown",
+                ),
+            )
+            saved_artifacts.append(md_filename)
+        except ValueError:
+            # Artifact service may be disabled in minimal in-memory runner setups
+            pass
+
+    # 2. Export local copies to gitignored outputs/ directory
+    output_dir = get_output_dir()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    json_path = output_dir / json_filename
+    md_path = output_dir / md_filename
+    json_path.write_text(json_text, encoding="utf-8")
+    md_path.write_text(markdown_text, encoding="utf-8")
+
     payload = dossier.model_dump()
     tool_context.state["investigation_dossier"] = payload
+    tool_context.state["dossier_artifacts"] = saved_artifacts
+    tool_context.state["dossier_output_paths"] = {
+        "json": str(json_path),
+        "markdown": str(md_path),
+    }
     return payload
 
 
@@ -135,22 +255,24 @@ summary_agent = Agent(
     name=AGENT_NAME,
     model=build_gemini_model(),
     description=(
-        "Assembles the validated InvestigationDossier from session state and produces "
-        "an advisory-only L1/L2 Financial Crime investigator summary."
+        "Assembles the validated InvestigationDossier from session state, saves JSON and "
+        "Markdown artifacts, and produces an advisory-only L1/L2 investigator summary."
     ),
     instruction=(
         "You are the AML Investigation Summary Agent. Call build_investigation_dossier() "
-        "immediately to validate all four sub-agent outputs from session state and derive "
-        "the deterministic AdvisorySignal. If status is ALERT_NOT_FOUND, clearly tell the "
-        "investigator that the alert ID was not found and list valid demo alert IDs "
-        "(ALT-1001, ALT-1002, ALT-1003). Otherwise present a clear, well-structured L1/L2 "
-        "Investigator Dossier Summary covering: (1) Advisory Signal & Disposition Authority "
-        "(explicitly state HUMAN_REQUIRED), (2) Alert & Threshold Context, (3) Customer KYC, "
-        "Prior SMRs & Counterparties, (4) Deterministic Transaction Profile (holistic vs. "
-        "alerted counts and risk flags), (5) Negative Media Hits & URLs, (6) Data Quality "
-        "Warnings/Caveats, and (7) Cited Evidence IDs. Never recommend or execute an "
-        "autonomous final disposition (never say CLOSE_ALERT, FILE_SMR, BLOCK_ACCOUNT, or "
-        "EXIT_CUSTOMER)."
+        "immediately to validate all four sub-agent outputs from session state, derive the "
+        "deterministic AdvisorySignal, and export JSON/Markdown dossier artifacts. If status "
+        "is ALERT_NOT_FOUND, clearly tell the investigator that the alert ID was not found "
+        "and list valid demo alert IDs (ALT-1001, ALT-1002, ALT-1003). Otherwise present a "
+        "clear, well-structured L1/L2 Investigator Dossier Summary covering: (1) Advisory "
+        "Signal & Disposition Authority (explicitly state HUMAN_REQUIRED), (2) Alert & "
+        "Threshold Context, (3) Customer KYC, Prior SMRs & Counterparties, (4) Deterministic "
+        "Transaction Profile (holistic vs. alerted counts and risk flags), (5) Negative Media "
+        "Hits & URLs, (6) Data Quality Warnings/Caveats, (7) Cited Evidence IDs, and "
+        "(8) Note that the full JSON and Markdown dossier files (`<dossier_id>.json` and "
+        "`<dossier_id>.md`) have been saved to the ADK Artifacts tab and `outputs/` folder. "
+        "Never recommend or execute an autonomous final disposition (never say CLOSE_ALERT, "
+        "FILE_SMR, BLOCK_ACCOUNT, or EXIT_CUSTOMER)."
     ),
     tools=[build_investigation_dossier],
     output_key="investigation_summary",

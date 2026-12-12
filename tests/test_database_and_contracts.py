@@ -119,6 +119,8 @@ def test_evidence_ref_strips_null_llm_noise_but_preserves_gr01() -> None:
 
 
 def test_dossier_enforces_non_disposition_guardrails_ac04(seeded_db: Path, tool_context) -> None:
+    import asyncio
+
     from aml_tms_agent.sub_agents.auto_alert_agent import collect_alert_details
     from aml_tms_agent.sub_agents.customer_investigation_agent import investigate_alerted_customer
     from aml_tms_agent.sub_agents.negative_media_agent import screen_customer_negative_media
@@ -129,7 +131,7 @@ def test_dossier_enforces_non_disposition_guardrails_ac04(seeded_db: Path, tool_
     investigate_alerted_customer(tool_context)
     profile_customer_transactions(tool_context)
     screen_customer_negative_media(tool_context)
-    payload = build_investigation_dossier(tool_context)
+    payload = asyncio.run(build_investigation_dossier(tool_context))
 
     with pytest.raises(ValidationError):
         InvestigationDossier.model_validate({**payload, "advisory_signal": "CLOSE_ALERT"})

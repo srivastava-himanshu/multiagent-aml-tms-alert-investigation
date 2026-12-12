@@ -98,6 +98,7 @@ Google ADK (`adk web` and `adk run`) automatically loads `aml_tms_agent/.env` on
 | `GOOGLE_CLOUD_LOCATION` | Yes (Vertex AI) | `us-central1` | Vertex AI region when `GOOGLE_GENAI_USE_VERTEXAI=TRUE` |
 | `GEMINI_MODEL` | No | `gemini-3.5-flash-lite` | Gemini model ID used by all sub-agents (e.g., `gemini-3.5-flash-lite`, `gemini-2.5-flash-lite`) |
 | `AML_TMS_DB_PATH` | No | `data/aml_tms.db` | SQLite database path (pre-seeded DB ships in `data/aml_tms.db`, auto-recreated if missing) |
+| `AML_TMS_OUTPUT_DIR` | No | `outputs/` | Local directory where `<dossier_id>.json` and `<dossier_id>.md` reports are exported (gitignored) |
 
 All sub-agents wrap the Gemini model with `HttpRetryOptions(attempts=6, initial_delay=5.0, max_delay=35.0, exp_base=2.0, http_status_codes=[429, 500, 503, 504])` for automatic exponential-backoff retries that clear transient 429/503 API spikes and free-tier RPM cooldown windows.
 
@@ -135,6 +136,8 @@ adk web --port 8000
 # adk web aml_tms_agent --port 8000
 # adk run aml_tms_agent "Investigate ALT-1001"
 ```
+
+> **Capturing Investigation Outputs:** Every completed run automatically saves both `<dossier_id>.json` (full structured `InvestigationDossier` with `audit_trail` & `evidence_refs`) and `<dossier_id>.md` (formatted investigator report) to the **ADK Web `Artifacts` tab** (for one-click download) **and** locally to `outputs/` (gitignored).
 
 > **Windows PATH note:** If `adk` is not on your `PATH`, invoke it via `python -m google.adk.cli web aml_tms_agent --port 8000` (or the full path to `Scripts\adk.exe`).
 

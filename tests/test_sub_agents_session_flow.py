@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -15,12 +16,12 @@ from aml_tms_agent.sub_agents.transaction_profiler_agent import profile_customer
 
 
 def _run_five_stage_state_flow(alert_id: str, ctx: Any) -> dict[str, Any]:
-    """Simulate the exact sequential edge handoff via shared ADK session state."""
+    """Simulate the exact sequential/parallel edge handoff via shared ADK session state."""
     collect_alert_details(alert_id, ctx)
     investigate_alerted_customer(ctx)
     profile_customer_transactions(ctx)
     screen_customer_negative_media(ctx)
-    return build_investigation_dossier(ctx)
+    return asyncio.run(build_investigation_dossier(ctx))
 
 
 def test_ac01_high_risk_multi_signal_alt_1001(seeded_db: Path, tool_context) -> None:
@@ -115,7 +116,7 @@ def test_ac05_missing_alert_handled_cleanly_across_pipeline(seeded_db: Path, too
     assert profile_customer_transactions(tool_context)["skipped"] is True
     assert screen_customer_negative_media(tool_context)["skipped"] is True
 
-    summary_res = build_investigation_dossier(tool_context)
+    summary_res = asyncio.run(build_investigation_dossier(tool_context))
     assert summary_res["status"] == "ALERT_NOT_FOUND"
     assert "ALT-9999" in summary_res["error"]
 
@@ -149,7 +150,9 @@ def test_parallel_branch_completion_order_is_race_free_and_deterministic(
     screen_customer_negative_media(tool_context)
     profile_customer_transactions(tool_context)
 
-    dossier = InvestigationDossier.model_validate(build_investigation_dossier(tool_context))
+    dossier = InvestigationDossier.model_validate(
+        asyncio.run(build_investigation_dossier(tool_context))
+    )
     assert dossier.advisory_signal == AdvisorySignal.HIGH_PRIORITY_REVIEW
     assert [step.agent_name for step in dossier.audit_trail] == [
         "auto_alert_agent",
@@ -157,3 +160,29 @@ def test_parallel_branch_completion_order_is_race_free_and_deterministic(
         "transaction_profiler_agent",
         "negative_media_agent",
     ]
+
+
+def test_summary_agent_exports_adk_artifacts_and_local_files(
+    seeded_db: Path, tool_context
+) -> None:
+    """Verify build_investigation_dossier saves both JSON and Markdown ADK artifacts and local files."""
+    raw = _run_five_stage_state_flow("ALT-1001", tool_context)
+    dossier_id = raw["dossier_id"]
+
+    # Native ADK Artifacts saved via tool_context.save_artifact
+    assert set(tool_context.state["dossier_artifacts"]) == {
+        f"{dossier_id}.json",
+        f"{dossier_id}.md",
+    }
+    assert f"{dossier_id}.json" in tool_context.artifacts
+    assert f"{dossier_id}.md" in tool_context.artifacts
+
+    # Local files exported to configured output directory
+    output_paths = tool_context.state["dossier_output_paths"]
+    json_file = Path(output_paths["json"])
+    md_file = Path(output_paths["markdown"])
+    assert json_file.is_file()
+    assert md_file.is_file()
+    assert json.loads(json_file.read_text(encoding="utf-8"))["alert_id"] == "ALT-1001"
+    assert "HIGH_PRIORITY_REVIEW" in md_file.read_text(encoding="utf-8")
+    assert "HUMAN_REQUIRED" in md_file.read_text(encoding="utf-8")
